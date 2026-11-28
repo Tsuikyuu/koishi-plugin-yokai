@@ -103,6 +103,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
     "- 请在输出前仔细思考：",
     "  1. 你需要哪些信息？你是否记得它们？如果不记得，仔细遍历**整个聊天记录**去找到它们",
     "  2. 你的输出是否符合**所有的要求、设定**？如果不符合，需要修正",
+    "  3. 检查发言节奏与近期 <history> 中自己的气泡形态：是否把几层意思用一串逗号硬塞进了单个长气泡？是否陷入了“表情包 + 一段话”或连刷表情包的固定套路？若是，拆成自然的短气泡或删去多余表情包",
     "  完成后，才能输出正式的结果",
   ].join("\n")
   const attachmentParts: ReadonlyArray<ModelUserPart> = attachments.flatMap((attachment): ReadonlyArray<ModelUserPart> => [

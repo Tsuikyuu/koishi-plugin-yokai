@@ -518,6 +518,8 @@ test("context skips known/self stickers in attachment window and renders dynamic
   assert.equal(typeof system?.content, "string")
   if (typeof system?.content === "string") {
     assert.match(system.content, /## 表情包使用与管理/)
+    assert.match(system.content, /短句分泡/)
+    assert.match(system.content, /克制使用与反定式/)
     assert.doesNotMatch(system.content, /趴在被窝里困得睁不开眼/)
   }
 
