@@ -18,6 +18,7 @@ Koishi AI 角色扮演插件。
 | `characters.presets`      | `{ default: default.yml }`     | 角色 ID 到 YAML 文件相对路径的映射                      |
 | `roleplay.character`           | `default`                      | 新频道首次触发时绑定的默认角色 ID（已有频道保持原绑定） |
 | `roleplay.routineEnabled`      | `true`                         | 是否在启动时生成角色日常作息并在对话中启用日程          |
+| `roleplay.webAccess`           | `true`                         | 是否启用模型原生联网搜索与网页读取（使用不支持原厂内置联网工具的中转站时请关闭） |
 | `roleplay.triggerOnAt`         | `true`                         | 群聊中 `@` 机器人时是否触发生成                         |
 | `roleplay.triggerOnQuote`      | `true`                         | 群聊中引用机器人消息时是否触发生成                      |
 | `roleplay.triggerOnName`       | `true`                         | 群聊消息中包含角色名称或别名时是否触发生成              |
