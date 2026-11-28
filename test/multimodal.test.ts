@@ -29,7 +29,7 @@ import { countAvailableImages, selectImages } from "../src/dialogue/context/atta
 import type { ChannelTrigger } from "../src/dialogue/trigger"
 import { decodeChannelResponse } from "../src/dialogue/response/parse-xml"
 import { ChannelRoleplay } from "../src/dialogue/dialogue"
-import { ChannelRoleplayLive } from "../src/dialogue/execute"
+import { ChannelRoleplayLive, outboundPacingMs } from "../src/dialogue/execute"
 import { ChannelTriggersLive } from "../src/dialogue/next-reply/track-triggers"
 import { ModelGateway } from "../src/models/gateway"
 import type { ModelInput, ModelOutput } from "../src/models/model"
@@ -697,6 +697,122 @@ test("character saves a sticker from group chat and manages/reuses it globally a
         remainingRows.map((row) => ({ id: row.id, summary: row.summary })),
         [{ id: "新猫猫", summary: "换一张新的反应图" }],
       )
+    } finally {
+      await baseRuntime.dispose()
+    }
+  } finally {
+    fork.dispose()
+    await ctx.lifecycle.flush()
+    await ctx.stop()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("outboundPacingMs scales with bubble length and multi-bubble turns pace consecutive sends", async () => {
+  const shortMsg = Schema.decodeSync(MessageAction)({ type: "message", parts: [{ type: "text", text: "点不开" }] })
+  const longerMsg = Schema.decodeSync(MessageAction)({
+    type: "message",
+    parts: [{ type: "text", text: "我本体买来都还躺在库里吃灰" }],
+  })
+  const stickerDelivery: StickerDelivery = {
+    type: "sticker",
+    stickerId: Schema.decodeSync(StickerId)("sleepy"),
+    summary: "困",
+    sha256: "b".repeat(64),
+    mimeType: "image/png",
+    byteLength: png.byteLength,
+    bytes: png,
+  }
+  assert.ok(outboundPacingMs(shortMsg, 0.5) < outboundPacingMs(longerMsg, 0.5))
+  assert.ok(outboundPacingMs(shortMsg, 0) >= 350)
+  assert.ok(outboundPacingMs(longerMsg, 1) <= 2600)
+  assert.ok(outboundPacingMs(stickerDelivery, 0.5) >= 500 && outboundPacingMs(stickerDelivery, 0.5) <= 700)
+
+  const root = await mkdtemp(join(tmpdir(), "yokai-pacing-turn-"))
+  const ctx = new Context()
+  ctx.plugin(SQLite, { path: ":memory:" })
+  registerModels(ctx)
+  registerHistoryModel(ctx)
+  const timestamps: number[] = []
+  const sent: string[] = []
+  const { bot, fork } = addBot(ctx, sent)
+  const originalSend = bot.sendMessage.bind(bot)
+  bot.sendMessage = async (channelId, content, referrer, options) => {
+    timestamps.push(Date.now())
+    return originalSend(channelId, content, referrer, options)
+  }
+  await ctx.start()
+  await ctx.database.prepared()
+  try {
+    await ctx.database.createChannel("media-test", "group-pace", { assignee: "bot" })
+    const serialize = (await Effect.runPromise(Semaphore.make(1))).withPermit
+    const media = channelMediaStoreFile(ctx.http, join(root, "media"), root)
+    const history = await Effect.runPromise(createKoishiHistory(ctx, serialize, media))
+    const baseRuntime = ManagedRuntime.make(
+      Layer.mergeAll(
+        databaseLayer(ctx.database, serialize),
+        stickerStoreLayer(ctx.database, serialize, join(root, "stickers")),
+        ChannelTriggersLive,
+      ),
+    )
+    try {
+      const characterId = Schema.decodeSync(CharacterId)("default")
+      const preset = Schema.decodeSync(CharacterPreset)({
+        version: 1,
+        character: {
+          id: "default",
+          name: "小追求",
+          aliases: [],
+          basicSetting: "设定",
+          detailedSetting: "",
+          scene: "群聊",
+          style: "简短",
+          guidance: [],
+        },
+        initialState: { emotion: "平静", condition: "在线", activity: "闲聊", short_memory: "" },
+      })
+      const fakeModel = Layer.succeed(
+        ModelGateway,
+        ModelGateway.of({
+          capabilities: { imageInput: true },
+          generate: () =>
+            Effect.succeed({
+              text: '<response><think/><actions><message quote="p1">点不开</message><message>发的啥</message></actions></response>',
+            }),
+        }),
+      )
+      const session = bot.session({
+        type: "message",
+        timestamp: Date.now(),
+        user: { id: "u1", name: "Alice" },
+        channel: { id: "group-pace", type: Universal.Channel.Type.TEXT },
+        guild: { id: "guild" },
+        message: { id: "p1", content: "看看这个链接" },
+      })
+      const received = await Effect.runPromise(history.recordIncoming(session))
+      assert.ok(received)
+      const startedAt = Date.now()
+      const roleplay = ChannelRoleplayLive("Asia/Shanghai", undefined).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            fakeModel,
+            CharacterCatalogStatic([preset]),
+            history.channelPlatform(session),
+            Layer.succeed(ChannelMediaStore, media),
+          ),
+        ),
+      )
+      const exit = await baseRuntime.runPromiseExit(
+        Effect.flatMap(ChannelRoleplay, (service) => service.reply({ ...received, presetId: characterId })).pipe(
+          Effect.provide(roleplay),
+        ),
+      )
+      assert.equal(exit._tag, "Success")
+      assert.equal(sent.length, 2)
+      assert.equal(timestamps.length, 2)
+      // 首条立即发出，第二条经过打字停顿再发出
+      assert.ok(timestamps[0]! - startedAt < 250)
+      assert.ok(timestamps[1]! - timestamps[0]! >= 450)
     } finally {
       await baseRuntime.dispose()
     }

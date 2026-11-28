@@ -1,4 +1,4 @@
-import { DateTime, Effect, Layer, Schema } from "effect"
+import { DateTime, Effect, Layer, Random, Schema } from "effect"
 import { InvalidReply } from "./invalid-reply"
 import { channelIdOf, type Channel, type ChannelKey } from "../channels/channel"
 import type { Message } from "../channels/message"
@@ -55,6 +55,18 @@ type Execution =
   | { readonly type: "sticker-delete"; readonly stickerId: StickerId }
   | { readonly type: "note-add"; readonly action: NoteAction }
   | { readonly type: "routine"; readonly action: RoutineAction }
+
+// 同一轮连发多条气泡时，按下一条内容的打字或选图耗时计算拟人化停顿（首条外发动作不等待）。
+export const outboundPacingMs = (action: MessageAction | StickerDelivery, jitter: number): number => {
+  const clamped = Math.min(1, Math.max(0, jitter))
+  const scale = 0.85 + clamped * 0.3
+  if (action.type === "sticker") {
+    return Math.round(600 * scale)
+  }
+  const units = action.parts.reduce((sum, part) => sum + (part.type === "text" ? [...part.text].length : 2), 0)
+  const base = Math.min(2200, Math.max(420, 340 + units * 85))
+  return Math.round(base * scale)
+}
 
 export const ChannelRoleplayLive = (
   timezone: string,
@@ -301,6 +313,13 @@ export const ChannelRoleplayLive = (
         let completedActions = 0
         let spoke = false
         for (const execution of executions) {
+          if ((execution.type === "message" || execution.type === "sticker") && spoke) {
+            const delayMs = outboundPacingMs(
+              execution.type === "message" ? execution.action : execution.delivery,
+              yield* Random.next,
+            )
+            yield* Effect.sleep(`${delayMs} millis`)
+          }
           let actionEffect: Effect.Effect<void, ChannelExecutionError["cause"]>
           switch (execution.type) {
             case "message":
