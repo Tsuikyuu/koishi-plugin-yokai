@@ -146,7 +146,7 @@ export const ChannelRoleplayLive = (
               ? `提醒=${trigger.text}`
               : `原因=${trigger.reason}`
         yield* Effect.logDebug(
-          `回合开始（角色=${channel.presetId}，${triggerSummary}，历史=${history.messages.length}条/${history.participants.length}人，图片=${imageSummary}，表情包=${currentStickers.length}张，笔记=${notes.length}条，提示词=${promptChars}字符）`,
+          `回合开始（角色=${channel.presetId}，${triggerSummary}，历史=${history.messages.length}条/${history.participants.length}人，图片=${imageSummary}，表情包=${currentStickers.length}张，笔记=${notes.length}条，联网=${webAccess ? "开启" : "关闭"}，提示词=${promptChars}字符）`,
         )
         const output = yield* generateChannelResponse(
           channel,

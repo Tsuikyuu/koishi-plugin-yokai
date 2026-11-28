@@ -10,6 +10,71 @@ import { GenerateContentResponse, ModelContent } from "./protocol"
 const invalid = () => new ModelError({ kind: "InvalidResponse" })
 const incomplete = () => new ModelError({ kind: "IncompleteResponse" })
 
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+const clip = (value: string, max = 240): string => (value.length <= max ? value : `${value.slice(0, max)}...`)
+
+const describeServerActivity = (
+  parts: ReadonlyArray<(typeof ModelContent.Type)["parts"][number]>,
+  groundingMetadata: unknown,
+  urlContextMetadata: unknown,
+): string | undefined => {
+  const segments: string[] = []
+  const responsesById = new Map<string, Readonly<Record<string, unknown>>>()
+  for (const part of parts) {
+    if ("toolResponse" in part && typeof part.toolResponse.id === "string") {
+      responsesById.set(part.toolResponse.id, part.toolResponse)
+    }
+  }
+  const serverCalls = parts.flatMap((part) => ("toolCall" in part ? [part.toolCall] : []))
+  if (serverCalls.length > 0) {
+    const formatted = serverCalls.map((call) => {
+      const kind =
+        typeof call.toolType === "string"
+          ? call.toolType
+          : typeof call.toolName === "string"
+            ? call.toolName
+            : "tool"
+      const args = call.args === undefined ? "" : clip(JSON.stringify(call.args))
+      const paired = typeof call.id === "string" ? responsesById.get(call.id) : undefined
+      const outLen = paired?.response === undefined ? undefined : JSON.stringify(paired.response).length
+      return `${kind}(${args})${outLen === undefined ? "" : ` -> ${outLen}字符`}`
+    })
+    segments.push(`服务端调用=[${formatted.join("; ")}]`)
+  }
+  if (isRecord(urlContextMetadata) && Array.isArray(urlContextMetadata.urlMetadata)) {
+    const urls = urlContextMetadata.urlMetadata.flatMap((entry) => {
+      if (!isRecord(entry) || typeof entry.retrievedUrl !== "string") return []
+      const status =
+        typeof entry.urlRetrievalStatus === "string"
+          ? entry.urlRetrievalStatus.replace(/^URL_RETRIEVAL_STATUS_/, "")
+          : "UNKNOWN"
+      return [`${entry.retrievedUrl} (${status})`]
+    })
+    if (urls.length > 0) segments.push(`URL抓取=[${urls.join(", ")}]`)
+  }
+  if (isRecord(groundingMetadata)) {
+    const queries = Array.isArray(groundingMetadata.webSearchQueries)
+      ? groundingMetadata.webSearchQueries.filter((q): q is string => typeof q === "string" && q !== "")
+      : []
+    if (queries.length > 0) segments.push(`搜索词=${JSON.stringify(queries)}`)
+    if (Array.isArray(groundingMetadata.groundingChunks) && groundingMetadata.groundingChunks.length > 0) {
+      const titles = groundingMetadata.groundingChunks
+        .flatMap((chunk) => {
+          if (!isRecord(chunk) || !isRecord(chunk.web)) return []
+          const label = typeof chunk.web.title === "string" && chunk.web.title !== "" ? chunk.web.title : chunk.web.uri
+          return typeof label === "string" && label !== "" ? [clip(label, 60)] : []
+        })
+        .slice(0, 5)
+      segments.push(
+        `参考来源=${groundingMetadata.groundingChunks.length}条${titles.length === 0 ? "" : `（${titles.join(" | ")}）`}`,
+      )
+    }
+  }
+  return segments.length === 0 ? undefined : `Gemini 联网工具详情：${segments.join("，")}`
+}
+
 export const ModelGatewayGemini = (
   config: GeminiConfig,
   capabilities: ModelCapabilities = { imageInput: true },
@@ -76,6 +141,12 @@ export const ModelGatewayGemini = (
             if (candidate.finishReason !== "STOP") return yield* Effect.fail(incomplete())
             const content = yield* Schema.decodeUnknownEffect(ModelContent)(candidate.content).pipe(Effect.mapError(invalid))
             const visible = content.parts.filter((part) => part.thought !== true)
+            const serverSummary = describeServerActivity(
+              visible,
+              candidate.groundingMetadata,
+              candidate.urlContextMetadata,
+            )
+            if (serverSummary !== undefined) yield* Effect.logDebug(serverSummary)
             const text = visible.flatMap((part) => ("text" in part ? [part.text] : [])).join("")
             const calls = visible.flatMap((part) => ("functionCall" in part ? [part.functionCall] : []))
             if (Arr.isArrayNonEmpty(calls)) {

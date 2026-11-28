@@ -50,6 +50,26 @@ export const ModelGatewayChatCompletions = (
             const choice = completion.choices[0]
             if (completion.choices.length !== 1 || choice === undefined)
               return yield* Effect.fail(new ModelError({ kind: "InvalidResponse" }))
+            if (choice.message.annotations?.length) {
+              const sources = choice.message.annotations
+                .flatMap((entry) => {
+                  if (typeof entry !== "object" || entry === null) return []
+                  const citation = Reflect.get(entry, "url_citation")
+                  if (typeof citation === "object" && citation !== null) {
+                    const title = Reflect.get(citation, "title")
+                    const url = Reflect.get(citation, "url")
+                    if (typeof title === "string" && title !== "" && typeof url === "string" && url !== "") {
+                      return [`${title} (${url})`]
+                    }
+                    if (typeof url === "string" && url !== "") return [url]
+                  }
+                  return []
+                })
+                .slice(0, 5)
+              yield* Effect.logDebug(
+                `Chat Completions 服务端联网引用（共 ${choice.message.annotations.length} 条）${sources.length === 0 ? "" : `：${sources.join(" | ")}`}`,
+              )
+            }
             // 思考模式带工具时须续接原始推理；仅保存在不透明字段中，不进入角色正文或调用记录。
             const continuation =
               input.tools === undefined || choice.message.reasoning_content == null

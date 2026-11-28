@@ -50,6 +50,28 @@ const Continuation = Schema.Struct({ api: Schema.Literal("openai-responses"), ou
 const invalid = () => new ModelError({ kind: "InvalidResponse" })
 const incomplete = () => new ModelError({ kind: "IncompleteResponse" })
 
+const describeWebSearchCalls = (output: typeof Output.Type): string | undefined => {
+  const searches = output.filter((item) => item.type === "web_search_call")
+  if (searches.length === 0) return undefined
+  const formatted = searches.map((item) => {
+    const action =
+      typeof item.action === "object" && item.action !== null && !Array.isArray(item.action)
+        ? (item.action as Readonly<Record<string, unknown>>)
+        : undefined
+    const kind = typeof action?.type === "string" ? action.type : "web_search"
+    const detail =
+      typeof action?.url === "string"
+        ? ` ${action.url}`
+        : Array.isArray(action?.queries)
+          ? ` queries=${JSON.stringify(action.queries)}`
+          : typeof action?.query === "string"
+            ? ` query=${JSON.stringify(action.query)}`
+            : ""
+    return `[${item.id}] ${kind}(${item.status})${detail}`
+  })
+  return `OpenAI 服务端联网调用（共 ${searches.length} 项）：${formatted.join("; ")}`
+}
+
 const userContent = (content: ModelUserContent) => {
   if (typeof content === "string") return content
   return content.map((part) =>
@@ -127,6 +149,8 @@ export const ModelGatewayResponses = (
             const response = yield* Schema.decodeUnknownEffect(ResponseBody)(raw).pipe(Effect.mapError(invalid))
             if (response.status !== "completed") return yield* Effect.fail(incomplete())
             const output = yield* Schema.decodeUnknownEffect(Output)(response.output).pipe(Effect.mapError(invalid))
+            const searchSummary = describeWebSearchCalls(output)
+            if (searchSummary !== undefined) yield* Effect.logDebug(searchSummary)
             const messages = output.filter((item) => item.type === "message")
             const calls = output.filter((item) => item.type === "function_call")
             if (

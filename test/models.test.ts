@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import test, { type TestContext } from "node:test"
 import { App, HTTP } from "koishi"
-import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted, References } from "effect"
 import { ModelGateway } from "../src/models/gateway"
 import type { ModelInput } from "../src/models/model"
 import { ModelGatewayDeepSeek } from "../src/models/deepseek/gateway"
@@ -1057,12 +1057,40 @@ test("gateways expose the model image capability used by the dialogue window", a
 })
 
 test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAccess is enabled and preserve multi-turn continuations", async (t) => {
+  const debugLogs: string[] = []
+  const withDebugLogs = <A, E>(effect: Effect.Effect<A, E>) =>
+    effect.pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Logger.layer([
+            Logger.make(({ message, logLevel }) => {
+              if (logLevel !== "Debug") return
+              const items = Array.isArray(message) ? message : [message]
+              debugLogs.push(items.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join(" "))
+            }),
+          ]),
+          Layer.succeed(References.MinimumLogLevel, "Debug"),
+        ),
+      ),
+    )
+
   // 1. DeepSeek Chat Completions
   const deepseekBodies: { tools?: unknown }[] = []
   const deepseekFixture = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
       deepseekBodies.push(body as { tools?: unknown })
-      json(response, completion)
+      json(response, {
+        choices: [
+          {
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "hello",
+              annotations: [{ type: "url_citation", url_citation: { title: "Bilibili", url: "https://www.bilibili.com" } }],
+            },
+          },
+        ],
+      })
     })
   })
   const deepseek = ModelGatewayDeepSeek({
@@ -1072,7 +1100,9 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAcce
     timeoutMs: 1000,
   })
   assert.deepEqual(
-    await Effect.runPromise(generate(deepseek, deepseekFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true })),
+    await Effect.runPromise(
+      withDebugLogs(generate(deepseek, deepseekFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true })),
+    ),
     { text: "hello" },
   )
   assert.deepEqual(deepseekBodies.at(-1)?.tools, [
@@ -1080,6 +1110,7 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAcce
     { type: "deepseek_web_search", name: "deepseek_web_search" },
     { type: "deepseek_read_url", name: "deepseek_read_url" },
   ])
+  assert.ok(debugLogs.some((line) => line.includes("Chat Completions 服务端联网引用") && line.includes("https://www.bilibili.com")))
   await Effect.runPromise(generate(deepseek, deepseekFixture.app.http, { ...input, webAccess: false }))
   assert.equal(deepseekBodies.at(-1)?.tools, undefined)
 
@@ -1119,23 +1150,26 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAcce
     timeoutMs: 1000,
   })
   const firstOpenai = await Effect.runPromise(
-    generate(openai, openaiFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true }),
+    withDebugLogs(generate(openai, openaiFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true })),
   )
   assert.ok(firstOpenai.toolCalls && firstOpenai.continuation)
+  assert.ok(debugLogs.some((line) => line.includes("OpenAI 服务端联网调用") && line.includes("open_page(completed) https://example.com")))
   assert.deepEqual(openaiBodies[0]?.tools, [
     { type: "function", ...notebookQueryTool, strict: false },
     { type: "web_search" },
   ])
   const secondOpenai = await Effect.runPromise(
-    generate(openai, openaiFixture.app.http, {
-      messages: [
-        ...input.messages,
-        { role: "assistant", content: firstOpenai.text, toolCalls: firstOpenai.toolCalls, continuation: firstOpenai.continuation },
-        { role: "tool", toolCallId: "call_1", content: '{"results":[]}' },
-      ],
-      tools: [notebookQueryTool],
-      webAccess: true,
-    }),
+    withDebugLogs(
+      generate(openai, openaiFixture.app.http, {
+        messages: [
+          ...input.messages,
+          { role: "assistant", content: firstOpenai.text, toolCalls: firstOpenai.toolCalls, continuation: firstOpenai.continuation },
+          { role: "tool", toolCallId: "call_1", content: '{"results":[]}' },
+        ],
+        tools: [notebookQueryTool],
+        webAccess: true,
+      }),
+    ),
   )
   assert.deepEqual(secondOpenai, { text: "checked" })
   assert.deepEqual(openaiBodies[1]?.input, [
@@ -1200,11 +1234,12 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAcce
     timeoutMs: 1000,
   })
   const firstGemini = await Effect.runPromise(
-    generate(gemini, geminiFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true }),
+    withDebugLogs(generate(gemini, geminiFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true })),
   )
   assert.ok(firstGemini.toolCalls && firstGemini.continuation)
   assert.equal(firstGemini.toolCalls.length, 1)
   assert.equal(firstGemini.toolCalls[0]?.id, "fn-1")
+  assert.ok(debugLogs.some((line) => line.includes("Gemini 联网工具详情") && line.includes("URL_CONTEXT")))
   assert.deepEqual(geminiBodies[0]?.tools, [
     {
       functionDeclarations: [
@@ -1221,17 +1256,27 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAcce
   assert.deepEqual(geminiBodies[0]?.toolConfig, { includeServerSideToolInvocations: true })
 
   const secondGemini = await Effect.runPromise(
-    generate(gemini, geminiFixture.app.http, {
-      messages: [
-        ...input.messages,
-        { role: "assistant", content: firstGemini.text, toolCalls: firstGemini.toolCalls, continuation: firstGemini.continuation },
-        { role: "tool", toolCallId: "fn-1", content: '{"results":[]}' },
-      ],
-      tools: [notebookQueryTool],
-      webAccess: true,
-    }),
+    withDebugLogs(
+      generate(gemini, geminiFixture.app.http, {
+        messages: [
+          ...input.messages,
+          { role: "assistant", content: firstGemini.text, toolCalls: firstGemini.toolCalls, continuation: firstGemini.continuation },
+          { role: "tool", toolCallId: "fn-1", content: '{"results":[]}' },
+        ],
+        tools: [notebookQueryTool],
+        webAccess: true,
+      }),
+    ),
   )
   assert.deepEqual(secondGemini, { text: "grounded" })
+  assert.ok(
+    debugLogs.some(
+      (line) =>
+        line.includes("URL抓取=[https://example.com (SUCCESS)]") &&
+        line.includes('搜索词=["koishi"]'),
+    ),
+  )
+  assert.ok(!debugLogs.some((line) => line.includes("srv-sig-1") || line.includes("enc-1")))
   assert.deepEqual(geminiBodies[1]?.contents, [
     { role: "user", parts: [{ text: "hello" }] },
     { role: "model", parts: geminiServerParts },

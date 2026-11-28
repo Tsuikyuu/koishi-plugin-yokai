@@ -31,6 +31,8 @@ export const GenerateContentResponse = Schema.Struct({
       Schema.Struct({
         finishReason: Schema.optionalKey(Schema.String),
         content: Schema.optionalKey(Schema.Unknown),
+        groundingMetadata: Schema.optionalKey(Schema.Unknown),
+        urlContextMetadata: Schema.optionalKey(Schema.Unknown),
       }),
     ),
   ),

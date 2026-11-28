@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Option, Schema } from "effect"
+import { Cause, Duration, Effect, Exit, Option, Schema } from "effect"
 import { InvalidReply } from "./invalid-reply"
 import { type Channel } from "../channels/channel"
 import { type ModelInput, type ModelMessage, type ModelToolCall } from "../models/model"
@@ -28,6 +28,9 @@ type ParsedToolCall =
       readonly call: ModelToolCall
       readonly queries: (typeof NotebookQueryArguments.Type)["queries"]
     }
+
+const previewText = (value: string, maxChars = 600): string =>
+  value.length <= maxChars ? value : `${value.slice(0, maxChars)}...(共${value.length}字符)`
 
 const formatParseReceipt = (reason: string): string =>
   [
@@ -90,22 +93,36 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
       continue
     }
 
+    const round = toolRounds + 1
+    const draftHint = output.text.trim() === "" ? "" : `，附带草稿=${output.text.length}字符`
     yield* Effect.logDebug(
-      `第 ${toolRounds + 1} 轮模型请求工具：${output.toolCalls.map((call) => `${call.name}(${call.arguments})`).join("; ")}`,
+      `第 ${round} 轮模型请求工具（共 ${output.toolCalls.length} 项${draftHint}）：${output.toolCalls.map((call) => `[${call.id}] ${call.name}(${previewText(call.arguments, 300)})`).join("; ")}`,
     )
-    if (toolRounds === 8) return yield* Effect.fail(new InvalidReply({ reason: "工具调用超过 8 轮" }))
-    toolRounds += 1
+    if (toolRounds === 8) {
+      yield* Effect.logDebug("工具调用已达 8 轮上限，中止本轮生成")
+      return yield* Effect.fail(new InvalidReply({ reason: "工具调用超过 8 轮" }))
+    }
+    toolRounds = round
 
     const calls = yield* Effect.forEach(output.toolCalls, (call): Effect.Effect<ParsedToolCall, InvalidReply> =>
       Effect.gen(function* () {
         if (call.name === "wake-up") {
           const args = yield* parseWakeUp(call.arguments).pipe(
+            Effect.tapError(() =>
+              Effect.logDebug(`工具参数校验失败：[${call.id}] wake-up -> ${previewText(call.arguments, 300)}`),
+            ),
             Effect.mapError(() => new InvalidReply({ reason: "wake-up 工具参数无效" })),
           )
           return { type: "wake-up", call, args }
         }
-        if (call.name !== "notebook-query") return yield* Effect.fail(new InvalidReply({ reason: "未知工具" }))
+        if (call.name !== "notebook-query") {
+          yield* Effect.logDebug(`模型请求了未注册的工具：[${call.id}] ${call.name}`)
+          return yield* Effect.fail(new InvalidReply({ reason: "未知工具" }))
+        }
         const args = yield* parseArguments(call.arguments).pipe(
+          Effect.tapError(() =>
+            Effect.logDebug(`工具参数校验失败：[${call.id}] notebook-query -> ${previewText(call.arguments, 300)}`),
+          ),
           Effect.mapError(() => new InvalidReply({ reason: "记事本查询参数无效" })),
         )
         return { type: "notebook", call, queries: args.queries }
@@ -117,28 +134,41 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
       calls.some((item) => item.type === "wake-up" && item.args.operation !== "query")
     ) {
       const allowed = yield* tryEnterCommit
-      if (!allowed) return undefined
+      if (!allowed) {
+        yield* Effect.logDebug(`第 ${round} 轮工具含写操作但已被后续新消息抢占，放弃执行`)
+        return undefined
+      }
     }
 
     const results = yield* Effect.forEach(calls, (item) =>
       Effect.gen(function* () {
-        if (item.type === "wake-up")
-          return { content: JSON.stringify(yield* executeWakeUpTool(channel, timezone, item.args)), noteIds: [] }
-        const pages = yield* Effect.forEach(item.queries, (query) => notebook.query(channel.id, query), {
-          concurrency: "unbounded",
-        })
+        if (item.type === "wake-up") {
+          const [elapsed, value] = yield* Effect.timed(executeWakeUpTool(channel, timezone, item.args))
+          const content = JSON.stringify(value)
+          return {
+            content,
+            noteIds: [],
+            summary: `[${item.call.id}] wake-up[${item.args.operation}]（${Math.round(Duration.toMillis(elapsed))}ms） -> ${previewText(content)}`,
+          }
+        }
+        const [elapsed, pages] = yield* Effect.timed(
+          Effect.forEach(item.queries, (query) => notebook.query(channel.id, query), {
+            concurrency: "unbounded",
+          }),
+        )
+        const totalNotes = pages.reduce((sum, page) => sum + page.notes.length, 0)
+        const content = JSON.stringify({ results: pages })
         return {
-          content: JSON.stringify({ results: pages }),
+          content,
           noteIds: pages.flatMap((page) =>
             page.notes.flatMap((note) => [note.id, ...note.relations.map((relation) => relation.note.id)]),
           ),
+          summary: `[${item.call.id}] notebook-query（${item.queries.length}项查询，命中${totalNotes}条，${Math.round(Duration.toMillis(elapsed))}ms） -> ${previewText(content)}`,
         }
       }),
     )
 
-    yield* Effect.logDebug(
-      `工具执行完成：${calls.map(({ call }, index) => `${call.name} -> ${results[index]!.content}`).join("; ")}`,
-    )
+    yield* Effect.logDebug(`第 ${round} 轮工具执行完成：${results.map((result) => result.summary).join("; ")}`)
     noteIds = [...noteIds, ...results.flatMap((result) => result.noteIds)]
     const toolMessages: ReadonlyArray<ModelMessage> = calls.map(({ call }, index) => ({
       role: "tool",
