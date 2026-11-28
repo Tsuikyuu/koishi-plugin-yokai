@@ -25,7 +25,7 @@ import { MaxCharacterStickers, StickerId, type Sticker } from "../src/characters
 import { CharacterStickers, StickerConflict, StickerNotFound } from "../src/characters/sticker-store"
 import { stickerStoreLayer } from "../src/characters/koishi-sticker-store"
 import { buildChannelContext } from "../src/dialogue/context/build-context"
-import { selectImages } from "../src/dialogue/context/attachments"
+import { countAvailableImages, selectImages } from "../src/dialogue/context/attachments"
 import type { ChannelTrigger } from "../src/dialogue/trigger"
 import { decodeChannelResponse } from "../src/dialogue/response/parse-xml"
 import { ChannelRoleplay } from "../src/dialogue/dialogue"
@@ -444,6 +444,13 @@ test("context skips known/self stickers in attachment window and renders dynamic
     stickerId: Schema.decodeSync(StickerId)("old_self"),
     summary: "以前发过的贴图",
   }
+  const syncedSelfImage: MessagePart = {
+    type: "image",
+    kind: "image",
+    sha256: sha256Of(jpeg),
+    mimeType: "image/jpeg",
+    byteLength: jpeg.byteLength,
+  }
   const history: ChannelHistory = {
     bot: { id: Schema.decodeSync(ParticipantId)("bot"), name: "Bot" },
     participants: [
@@ -452,6 +459,7 @@ test("context skips known/self stickers in attachment window and renders dynamic
     ],
     messages: [
       { id: Schema.decodeSync(MessageId)("m0"), sender: Schema.decodeSync(ParticipantId)("bot"), time: 1, parts: [selfStickerPart] },
+      { id: Schema.decodeSync(MessageId)("m0b"), sender: Schema.decodeSync(ParticipantId)("bot"), time: 1, parts: [syncedSelfImage] },
       { id: Schema.decodeSync(MessageId)("m1"), sender: Schema.decodeSync(ParticipantId)("u1"), time: 2, parts: [freshImage] },
       { id: Schema.decodeSync(MessageId)("m2"), sender: Schema.decodeSync(ParticipantId)("u1"), time: 3, parts: [knownIncomingSticker] },
     ],
@@ -469,11 +477,13 @@ test("context skips known/self stickers in attachment window and renders dynamic
       },
     ],
   }
-  const selected = selectImages(history, trigger, new Set([savedSticker.sha256]))
+  const knownSet = new Set([savedSticker.sha256])
+  const selected = selectImages(history, trigger, knownSet)
   assert.deepEqual(
     selected.map((item) => item.messageId),
     ["m1"],
   )
+  assert.equal(countAvailableImages(history, trigger, knownSet), 1)
 
   const context = buildChannelContext({
     channel: {

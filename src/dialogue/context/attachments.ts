@@ -44,6 +44,7 @@ export const selectImages = (
   const selected: ImageCandidate[] = []
   let bytes = 0
   for (const message of queue) {
+    if (message.sender === history.bot.id) continue
     for (const [part, item] of message.parts.entries()) {
       if (selected.length === limit) return selected
       if (item.type !== "image" || !("sha256" in item)) continue
@@ -76,6 +77,7 @@ export const countAvailableImages = (
     ...history.messages,
   ]
   for (const message of messages) {
+    if (message.sender === history.bot.id) continue
     for (const item of message.parts) {
       if (item.type !== "image" || !("sha256" in item) || item.stickerId !== undefined) continue
       if (seen.has(item.sha256)) continue
