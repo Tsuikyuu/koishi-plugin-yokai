@@ -48,3 +48,8 @@
 - 功能模块之间保持单向依赖；不得反向依赖 config、runtime 或插件入口。跨模块编排放入 dialogue 或 runtime。
 - 原生数据库表契约与注册归所属功能，统一注册和依赖组装放在 runtime。
 - 角色状态及日常生成属于 characters；频道历史只接收历史查询条件；具体回复工具与短期唤醒策略属于 dialogue；scheduling 保持通用任务语义。
+
+## 版本与更新日志
+
+- 当前阶段暂不进行任何公开发布，保持 `package.json` 中 `"private": true`，不修改 `package.json` 的 `version` 字段。
+- 以日期（`YYYY-MM-DD`）作为内部版本标识维护根目录 `CHANGELOG.md`，每次完成功能、修复或重要重构后按日期归档记录变更内容。
