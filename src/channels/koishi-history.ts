@@ -1,6 +1,7 @@
 import { Effect, Layer, Ref, Result, Schema, Semaphore } from "effect"
 import { h, Universal, type Context, type Session } from "koishi"
 import { Message, Participant, ParticipantId, messageText, type MessagePart } from "./message"
+import { cleanHttpUrl, parseShareElement } from "./share-card"
 import { channelIdOf, type ChannelId, type ChannelKey } from "./channel"
 import { type ChannelOutboundAction } from "./message-action"
 import type { ChannelMediaStore } from "./media"
@@ -86,6 +87,26 @@ const contentParts = (media: ChannelMediaStore["Service"], elements: readonly h[
               parts.push({ type: "image", kind: "image", unavailable: true })
               if (typeof source === "string" && source !== "" && images < 9) pending.push({ index, source })
               images++
+              return
+            }
+            if (element.type === "a") {
+              const before = parts.length
+              if (element.children.length > 0) yield* walk(element.children)
+              const href = cleanHttpUrl(element.attrs.href)
+              if (href !== undefined) {
+                const label = parts
+                  .slice(before)
+                  .flatMap((part) => (part.type === "text" ? [part.text] : []))
+                  .join("")
+                  .trim()
+                if (label === "") parts.push({ type: "text", text: href })
+                else if (!label.includes(href)) parts.push({ type: "text", text: ` (${href})` })
+              }
+              return
+            }
+            const shared = parseShareElement(element)
+            if (shared !== undefined) {
+              parts.push(shared)
               return
             }
             if (element.children.length > 0) yield* walk(element.children)

@@ -37,6 +37,8 @@ const signatureOf = (message: Message): string | undefined => {
       if (trimmed !== "") tokens.push(`t:${trimmed}`)
     } else if (part.type === "image" && "sha256" in part) {
       tokens.push(`i:${part.sha256}`)
+    } else if (part.type === "share") {
+      tokens.push(`s:${part.url ?? ""}:${part.title ?? ""}:${part.summary ?? ""}`)
     }
   }
   return tokens.length === 0 ? undefined : tokens.join("|")

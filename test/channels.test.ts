@@ -10,6 +10,7 @@ import { ChannelPlatform } from "../src/channels/messaging"
 import { createKoishiHistory, encodeAction } from "../src/channels/koishi-history"
 import { registerHistoryModel } from "../src/channels/register-history"
 import { registerChannelModel } from "../src/channels/register-table"
+import { messageXml } from "../src/dialogue/context/xml"
 
 interface Sent {
   readonly channelId: string
@@ -498,6 +499,98 @@ test("realtime incoming message arriving while syncBot is fetching is not swallo
     assert.deepEqual(
       rows.map((row) => row.messageId),
       ["m-offline", "m9"],
+    )
+  } finally {
+    await f.close()
+  }
+})
+
+test("incoming Milky light-app, OneBot json/share/xml cards and links are recorded as user messages with sanitized URLs", async () => {
+  const f = await fixture()
+  try {
+    const sendElements = (id: string, elements: h[]) => {
+      const session = f.bot.session({
+        type: "message",
+        timestamp: 2000 + Number(id.replace(/\D/g, "") || "0"),
+        user: { id: "human", name: "Human" },
+        channel: { id: "room", type: Universal.Channel.Type.TEXT },
+        guild: { id: "guild" },
+        message: { id, elements, content: elements.join("") },
+      })
+      session.elements = elements
+      return f.history.recordIncoming(session)
+    }
+
+    const miniAppJson = JSON.stringify({
+      app: "com.tencent.miniapp_01",
+      prompt: "[QQ小程序]哔哩哔哩",
+      meta: {
+        detail_1: {
+          title: "哔哩哔哩",
+          desc: "【4K】年度混剪",
+          qqdocurl: "https://b23.tv/abcdef",
+        },
+      },
+    })
+    const newsJsonWithPrivateScheme = JSON.stringify({
+      app: "com.tencent.structmsg",
+      prompt: "[分享]某篇专栏",
+      meta: {
+        news: {
+          tag: "知乎",
+          title: "如何评价新的架构设计",
+          desc: "一文看懂核心取舍",
+          jumpUrl: "mqqapi://card/show_pslcard?uin=123",
+        },
+      },
+    })
+    const xmlCard =
+      '<?xml version="1.0" encoding="UTF-8"?><msg serviceID="1" url="//example.com/post?a=1&amp;b=2" brief="[分享]测试文章">' +
+      '<item><title>XML 卡片标题</title><summary>XML 卡片摘要</summary></item><source name="公众号" /></msg>'
+
+    const r1 = await Effect.runPromise(
+      sendElements("c1", [h("milky:light-app", { appName: "com.tencent.miniapp_01", jsonPayload: miniAppJson })]),
+    )
+    const r2 = await Effect.runPromise(sendElements("c2", [h("json", { data: newsJsonWithPrivateScheme })]))
+    const r3 = await Effect.runPromise(
+      sendElements("c3", [h("share", { title: "GitHub 仓库", content: "开源项目简介", url: "https://github.com/koishijs/koishi" })]),
+    )
+    const r4 = await Effect.runPromise(sendElements("c4", [h("xml", { data: xmlCard })]))
+    const r5 = await Effect.runPromise(
+      sendElements("c5", [
+        h.text("看看 "),
+        h("a", { href: "https://koishi.chat/zh-CN/" }, [h.text("官方文档")]),
+        h.text(" 和 "),
+        h("a", { href: "javascript:alert(1)" }, [h.text("危险链接")]),
+      ]),
+    )
+
+    assert.ok(r1 && r2 && r3 && r4 && r5)
+    assert.deepEqual(r1.incoming.parts, [
+      { type: "share", source: "哔哩哔哩", title: "【4K】年度混剪", url: "https://b23.tv/abcdef" },
+    ])
+    assert.deepEqual(r2.incoming.parts, [
+      { type: "share", source: "知乎", title: "如何评价新的架构设计", summary: "一文看懂核心取舍" },
+    ])
+    assert.deepEqual(r3.incoming.parts, [
+      { type: "share", title: "GitHub 仓库", summary: "开源项目简介", url: "https://github.com/koishijs/koishi" },
+    ])
+    assert.deepEqual(r4.incoming.parts, [
+      {
+        type: "share",
+        source: "公众号",
+        title: "XML 卡片标题",
+        summary: "XML 卡片摘要",
+        url: "https://example.com/post?a=1&b=2",
+      },
+    ])
+    assert.equal(
+      messageXml(r4.incoming),
+      `<message id="c4" sender="human" time="${r4.incoming.time}"><share source="公众号" title="XML 卡片标题" url="https://example.com/post?a=1&amp;b=2">XML 卡片摘要</share></message>`,
+    )
+    assert.equal(
+      messageXml(r5.incoming),
+      `<message id="c5" sender="human" time="${r5.incoming.time}"><text>看看 </text><text>官方文档</text><text> (https://koishi.chat/zh-CN/)</text><text> 和 </text><text>危险链接</text></message>`,
     )
   } finally {
     await f.close()

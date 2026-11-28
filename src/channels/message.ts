@@ -51,7 +51,19 @@ export type UnavailableImagePart = typeof UnavailableImagePart.Type
 export const ImagePart = Schema.Union([StoredImagePart, UnavailableImagePart])
 export type ImagePart = typeof ImagePart.Type
 
-export const MessagePart = Schema.Union([TextPart, MentionPart, ImagePart])
+// 群友转发的小程序、链接卡片等富媒体分享封面信息。
+export const SharePart = Schema.Struct({
+  type: Schema.Literal("share"),
+  title: Schema.optionalKey(Schema.NonEmptyString),
+  summary: Schema.optionalKey(Schema.NonEmptyString),
+  url: Schema.optionalKey(Schema.NonEmptyString),
+  source: Schema.optionalKey(Schema.NonEmptyString),
+}).check(
+  Schema.makeFilter((part) => part.title !== undefined || part.summary !== undefined || part.url !== undefined),
+)
+export type SharePart = typeof SharePart.Type
+
+export const MessagePart = Schema.Union([TextPart, MentionPart, ImagePart, SharePart])
 export type MessagePart = typeof MessagePart.Type
 
 // time 是 Unix 毫秒时间戳；展示时由上下文构造器格式化。
@@ -70,6 +82,10 @@ export const messageText = (message: Message): string =>
     .map((part) => {
       if (part.type === "text") return part.text
       if (part.type === "at") return `@${part.name ?? part.target}`
+      if (part.type === "share") {
+        const tag = part.source === undefined ? "[分享]" : `[分享｜${part.source}]`
+        return [tag, part.title, part.summary, part.url].filter((item) => item !== undefined).join(" ")
+      }
       return part.kind === "sticker" ? "[表情包]" : "[图片]"
     })
     .join("")
