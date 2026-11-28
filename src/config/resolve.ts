@@ -76,6 +76,7 @@ export const resolveConfig = Effect.fn("Yokai.resolveConfig")(function* (raw: Co
     presets: new Map(entries),
     characterId: config.roleplay.character,
     routineEnabled: config.roleplay.routineEnabled ?? true,
+    webAccess: config.roleplay.webAccess ?? true,
     triggers: {
       at: config.roleplay.triggerOnAt ?? true,
       quote: config.roleplay.triggerOnQuote ?? true,

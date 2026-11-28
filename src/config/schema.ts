@@ -103,6 +103,9 @@ export const Config: Schema<any, Config> = Schema.intersect([
       routineEnabled: Schema.boolean()
         .default(true)
         .description("启用角色日程：启动时生成日常时间表，并在对话中拼装日程上下文和提供日程调整动作"),
+      webAccess: Schema.boolean()
+        .default(true)
+        .description("启用模型原生联网搜索与网页读取；使用不支持原厂内置联网工具的第三方兼容中转站时请关闭"),
       triggerOnAt: Schema.boolean()
         .default(true)
         .description("群聊中 @ 机器人时触发生成"),

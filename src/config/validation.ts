@@ -119,6 +119,7 @@ export const AppConfig = Schema.Struct({
   roleplay: Schema.Struct({
     character: CharacterId,
     routineEnabled: Schema.optionalKey(Schema.Boolean),
+    webAccess: Schema.optionalKey(Schema.Boolean),
     triggerOnAt: Schema.optionalKey(Schema.Boolean),
     triggerOnQuote: Schema.optionalKey(Schema.Boolean),
     triggerOnName: Schema.optionalKey(Schema.Boolean),

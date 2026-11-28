@@ -14,6 +14,7 @@ import { ModelHttpKoishi } from "../src/models/http/koishi-client"
 import { ModelGatewayRecorded } from "../src/models/records/recorded-gateway"
 import { ModelTraceStore } from "../src/models/records/store"
 import { notebookQueryTool } from "../src/dialogue/tools/notebook-query"
+import { wakeUpTool } from "../src/dialogue/tools/wake-up"
 import { registerModelSchema, watchModelSchema } from "../src/runtime/model-schema"
 import { Config, ModelSchemaName } from "../src/config/schema"
 import { resolveModel } from "../src/config/resolve"
@@ -1053,4 +1054,187 @@ test("gateways expose the model image capability used by the dialogue window", a
     ),
   )
   assert.deepEqual(capabilities, { imageInput: false })
+})
+
+test("DeepSeek, OpenAI Responses and Gemini attach native web tools when webAccess is enabled and preserve multi-turn continuations", async (t) => {
+  // 1. DeepSeek Chat Completions
+  const deepseekBodies: { tools?: unknown }[] = []
+  const deepseekFixture = await fixture(t, (request, response) => {
+    void readBody(request).then((body) => {
+      deepseekBodies.push(body as { tools?: unknown })
+      json(response, completion)
+    })
+  })
+  const deepseek = ModelGatewayDeepSeek({
+    baseUrl: deepseekFixture.baseUrl,
+    apiKey: key,
+    model: "deepseek-flash",
+    timeoutMs: 1000,
+  })
+  assert.deepEqual(
+    await Effect.runPromise(generate(deepseek, deepseekFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true })),
+    { text: "hello" },
+  )
+  assert.deepEqual(deepseekBodies.at(-1)?.tools, [
+    { type: "function", function: notebookQueryTool },
+    { type: "deepseek_web_search", name: "deepseek_web_search" },
+    { type: "deepseek_read_url", name: "deepseek_read_url" },
+  ])
+  await Effect.runPromise(generate(deepseek, deepseekFixture.app.http, { ...input, webAccess: false }))
+  assert.equal(deepseekBodies.at(-1)?.tools, undefined)
+
+  // 2. OpenAI Responses (including web_search_call output item and multi-turn continuation)
+  const openaiBodies: { tools?: unknown; input?: unknown }[] = []
+  const firstOutput = [
+    { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc-1" },
+    { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "open_page", url: "https://example.com" } },
+    { type: "function_call", call_id: "call_1", name: "notebook-query", arguments: "{}", status: "completed" },
+  ]
+  const openaiFixture = await fixture(t, (request, response) => {
+    void readBody(request).then((body) => {
+      openaiBodies.push(body as { tools?: unknown; input?: unknown })
+      json(
+        response,
+        openaiBodies.length === 1
+          ? { status: "completed", output: firstOutput }
+          : {
+              status: "completed",
+              output: [
+                { type: "web_search_call", id: "ws_2", status: "failed" },
+                {
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [{ type: "output_text", text: "checked" }],
+                },
+              ],
+            },
+      )
+    })
+  })
+  const openai = ModelGatewayOpenAI({
+    baseUrl: openaiFixture.baseUrl,
+    apiKey: key,
+    model: "gpt-test",
+    timeoutMs: 1000,
+  })
+  const firstOpenai = await Effect.runPromise(
+    generate(openai, openaiFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true }),
+  )
+  assert.ok(firstOpenai.toolCalls && firstOpenai.continuation)
+  assert.deepEqual(openaiBodies[0]?.tools, [
+    { type: "function", ...notebookQueryTool, strict: false },
+    { type: "web_search" },
+  ])
+  const secondOpenai = await Effect.runPromise(
+    generate(openai, openaiFixture.app.http, {
+      messages: [
+        ...input.messages,
+        { role: "assistant", content: firstOpenai.text, toolCalls: firstOpenai.toolCalls, continuation: firstOpenai.continuation },
+        { role: "tool", toolCallId: "call_1", content: '{"results":[]}' },
+      ],
+      tools: [notebookQueryTool],
+      webAccess: true,
+    }),
+  )
+  assert.deepEqual(secondOpenai, { text: "checked" })
+  assert.deepEqual(openaiBodies[1]?.input, [
+    { role: "user", content: "hello" },
+    ...firstOutput,
+    { type: "function_call_output", call_id: "call_1", output: '{"results":[]}' },
+  ])
+
+  // 3. Gemini generateContent (googleSearch + urlContext alongside functionDeclarations with includeServerSideToolInvocations)
+  assert.equal(notebookQueryTool.parameters.type, "object")
+  assert.equal(wakeUpTool.parameters.type, "object")
+  assert.equal("anyOf" in wakeUpTool.parameters, false)
+  const geminiBodies: { tools?: unknown; toolConfig?: unknown; contents?: unknown }[] = []
+  const geminiServerParts = [
+    {
+      toolCall: { id: "srv-1", toolType: "URL_CONTEXT", args: { urls: ["https://example.com"] } },
+      thoughtSignature: "srv-sig-1",
+    },
+    {
+      toolResponse: { id: "srv-1", toolType: "URL_CONTEXT", response: { output: "page text" } },
+    },
+    {
+      functionCall: { id: "fn-1", name: "notebook-query", args: { queries: [] } },
+      thoughtSignature: "fn-sig-1",
+    },
+  ]
+  const geminiFixture = await fixture(t, (request, response) => {
+    void readBody(request).then((body) => {
+      geminiBodies.push(body as { tools?: unknown; toolConfig?: unknown; contents?: unknown })
+      json(
+        response,
+        geminiBodies.length === 1
+          ? geminiResponse(geminiServerParts)
+          : {
+              candidates: [
+                {
+                  finishReason: "STOP",
+                  content: {
+                    role: "model",
+                    parts: [
+                      { toolCall: { id: "srv-2", toolType: "GOOGLE_SEARCH_WEB" } },
+                      { toolResponse: { id: "srv-2", toolType: "GOOGLE_SEARCH_WEB", response: {} } },
+                      { text: "grounded" },
+                    ],
+                  },
+                  groundingMetadata: { webSearchQueries: ["koishi"] },
+                  urlContextMetadata: {
+                    urlMetadata: [
+                      { retrievedUrl: "https://example.com", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_SUCCESS" },
+                    ],
+                  },
+                },
+              ],
+            },
+      )
+    })
+  })
+  const gemini = ModelGatewayGemini({
+    baseUrl: `${geminiFixture.baseUrl}/v1beta`,
+    apiKey: key,
+    model: "gemini-test",
+    timeoutMs: 1000,
+  })
+  const firstGemini = await Effect.runPromise(
+    generate(gemini, geminiFixture.app.http, { ...input, tools: [notebookQueryTool], webAccess: true }),
+  )
+  assert.ok(firstGemini.toolCalls && firstGemini.continuation)
+  assert.equal(firstGemini.toolCalls.length, 1)
+  assert.equal(firstGemini.toolCalls[0]?.id, "fn-1")
+  assert.deepEqual(geminiBodies[0]?.tools, [
+    {
+      functionDeclarations: [
+        {
+          name: notebookQueryTool.name,
+          description: notebookQueryTool.description,
+          parametersJsonSchema: notebookQueryTool.parameters,
+        },
+      ],
+    },
+    { googleSearch: {} },
+    { urlContext: {} },
+  ])
+  assert.deepEqual(geminiBodies[0]?.toolConfig, { includeServerSideToolInvocations: true })
+
+  const secondGemini = await Effect.runPromise(
+    generate(gemini, geminiFixture.app.http, {
+      messages: [
+        ...input.messages,
+        { role: "assistant", content: firstGemini.text, toolCalls: firstGemini.toolCalls, continuation: firstGemini.continuation },
+        { role: "tool", toolCallId: "fn-1", content: '{"results":[]}' },
+      ],
+      tools: [notebookQueryTool],
+      webAccess: true,
+    }),
+  )
+  assert.deepEqual(secondGemini, { text: "grounded" })
+  assert.deepEqual(geminiBodies[1]?.contents, [
+    { role: "user", parts: [{ text: "hello" }] },
+    { role: "model", parts: geminiServerParts },
+    { role: "user", parts: [{ functionResponse: { id: "fn-1", name: "notebook-query", response: { output: '{"results":[]}' } } }] },
+  ])
 })

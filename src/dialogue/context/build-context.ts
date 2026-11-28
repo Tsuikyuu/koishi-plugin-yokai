@@ -18,6 +18,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
   now,
   routine,
   attachments,
+  webAccess,
 }) => {
   const state = channel.state
   const time = now
@@ -135,7 +136,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
           "trigger reason 为 wake-up、next-reply 或 ambient 时，这是无人直接点名你的主动回合；不要伪造用户消息，结合当前情境决定是否发言、收藏表情包或保持沉默。",
           `回应对方此刻表达的意思和情绪，只提及与话题有关的生活细节${routine === undefined ? "。" : "，不为了说明作息而补充起止时间、前后活动或解释整条时间线。"}`,
           "按角色性格决定说多少，不必每次都把事情解释完整。",
-          channelOutputProtocol(routine !== undefined),
+          channelOutputProtocol(routine !== undefined, webAccess === true),
           characterContext(preset),
         ].join("\n"),
       },

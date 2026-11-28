@@ -35,6 +35,7 @@ test("Koishi config auto-provisions built-in XiaoZhuiQiu default preset without 
     assert.equal(resolved.debug, false)
     assert.equal(resolved.directory, join(root, "data/yokai/characters"))
     assert.equal(resolved.characterId, "default")
+    assert.equal(resolved.webAccess, true)
 
     // 空目录首次解析时自动落盘内置「小追求」预设，且可通过目录服务完整校验加载
     const builtInPreset = await Effect.runPromise(
@@ -87,6 +88,7 @@ test("Koishi config auto-provisions built-in XiaoZhuiQiu default preset without 
           debug: true,
           roleplay: {
             character: "default",
+            webAccess: false,
             triggerOnAt: true,
             triggerOnQuote: false,
             triggerOnName: false,
@@ -100,6 +102,7 @@ test("Koishi config auto-provisions built-in XiaoZhuiQiu default preset without 
       ),
     )
     assert.equal(customized.debug, true)
+    assert.equal(customized.webAccess, false)
     assert.deepEqual(customized.triggers, {
       at: true,
       quote: false,

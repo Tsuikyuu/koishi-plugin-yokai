@@ -1285,3 +1285,78 @@ test(
     assert.equal(intervals.size, baselineTimers)
   },
 )
+
+test(
+  "share cards trigger private turns with <share> context and roleplay.webAccess toggles built-in web tools without affecting startup routines",
+  { timeout: 15000 },
+  async (t) => {
+    const f = await fixture(t)
+    const fork = f.ctx.plugin(yokai, f.config)
+    assert.ok(fork)
+    const startup = await f.firstRoutine.promise
+    assert.equal(startup.body.tools, undefined)
+    complete(startup, routine)
+    await f.ctx.lifecycle.flush()
+    assert.ifError(fork.error)
+
+    const cardPayload = JSON.stringify({
+      prompt: "[QQ小程序]哔哩哔哩",
+      meta: {
+        detail_1: {
+          title: "哔哩哔哩",
+          desc: "角色扮演测试视频",
+          qqdocurl: "https://b23.tv/xyz123",
+        },
+      },
+    })
+    const sendDirectCard = (id: string) => {
+      const elements = [h("milky:light-app", { appName: "com.tencent.miniapp_01", jsonPayload: cardPayload })]
+      const session = f.bot.session({
+        type: "message",
+        timestamp: Date.now(),
+        user: { id: "human", name: "Human" },
+        channel: { id: "private:human", type: Universal.Channel.Type.DIRECT },
+        message: { id, elements, content: elements.join("") },
+      })
+      session.elements = elements
+      session.content = elements.join("")
+      return f.ctx.parallel(session, "message", session)
+    }
+
+    await sendDirectCard("card-1")
+    assert.equal(f.sent.length, 1)
+    const enabledCall = f.calls.at(-1)
+    assert.ok(enabledCall)
+    const enabledPrompt = enabledCall.body.messages.map((item) => item.content).join("\n")
+    assert.match(enabledPrompt, /<share source="哔哩哔哩" title="角色扮演测试视频" url="https:\/\/b23\.tv\/xyz123" \/>/)
+    assert.match(enabledPrompt, /联网搜索与网页阅读/)
+    assert.ok(
+      enabledCall.body.tools?.some(
+        (tool) => typeof tool === "object" && tool !== null && "type" in tool && tool.type === "deepseek_read_url",
+      ),
+    )
+
+    fork.update({
+      ...f.config,
+      roleplay: { ...f.config.roleplay, routineEnabled: false, webAccess: false },
+    })
+    await f.ctx.lifecycle.flush()
+    assert.ifError(fork.error)
+
+    await sendDirectCard("card-2")
+    assert.equal(f.sent.length, 2)
+    const disabledCall = f.calls.at(-1)
+    assert.ok(disabledCall)
+    const disabledPrompt = disabledCall.body.messages.map((item) => item.content).join("\n")
+    assert.doesNotMatch(disabledPrompt, /联网搜索与网页阅读/)
+    assert.equal(
+      disabledCall.body.tools?.some(
+        (tool) => typeof tool === "object" && tool !== null && "type" in tool && tool.type !== "function",
+      ),
+      false,
+    )
+
+    fork.dispose()
+    await f.ctx.lifecycle.flush()
+  },
+)

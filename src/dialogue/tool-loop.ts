@@ -44,10 +44,15 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
   initialNoteIds: ReadonlyArray<NoteId>,
   timezone: string,
   tryEnterCommit?: Effect.Effect<boolean>,
+  webAccess?: boolean,
 ) {
   const model = yield* ModelGateway
   const notebook = yield* NotebookStore
-  let input: ModelInput = { ...context, tools: [notebookQueryTool, wakeUpTool] }
+  let input: ModelInput = {
+    ...context,
+    tools: [notebookQueryTool, wakeUpTool],
+    ...(webAccess === true ? { webAccess: true } : {}),
+  }
   let noteIds = initialNoteIds
   let toolRounds = 0
   let parseRetries = 0
@@ -72,6 +77,7 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
       const rejectedAssistant: ModelMessage = {
         role: "assistant",
         content: output.text,
+        ...(output.continuation === undefined ? {} : { continuation: output.continuation }),
       }
       const receiptMessage: ModelMessage = {
         role: "user",

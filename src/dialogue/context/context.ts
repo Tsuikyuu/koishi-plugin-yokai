@@ -20,5 +20,6 @@ export interface ChannelContextInput {
   readonly routine: CharacterRoutine | undefined
   // 本轮实际随请求附带的图片；未附带的图片在消息中标记 attached="false"。
   readonly attachments: ReadonlyArray<ImageAttachment>
+  readonly webAccess?: boolean
 }
 export type ChannelContextBuilder = (input: ChannelContextInput) => ModelInput

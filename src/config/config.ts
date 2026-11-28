@@ -22,6 +22,7 @@ export interface Config {
   readonly roleplay: {
     readonly character: string
     readonly routineEnabled?: boolean
+    readonly webAccess?: boolean
     readonly triggerOnAt?: boolean
     readonly triggerOnQuote?: boolean
     readonly triggerOnName?: boolean

@@ -61,6 +61,7 @@ export type ModelMessage = typeof ModelMessage.Type
 export const ModelInput = Schema.Struct({
   messages: Schema.Array(ModelMessage),
   tools: Schema.optionalKey(Schema.NonEmptyArray(ModelTool)),
+  webAccess: Schema.optionalKey(Schema.Boolean),
 })
 export type ModelInput = typeof ModelInput.Type
 

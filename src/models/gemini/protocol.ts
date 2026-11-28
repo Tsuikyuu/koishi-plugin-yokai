@@ -13,6 +13,8 @@ const thought = {
 const Part = Schema.Union([
   Schema.Struct({ text: Schema.String, ...thought }),
   Schema.Struct({ functionCall: FunctionCall, ...thought }),
+  Schema.Struct({ toolCall: Schema.Record(Schema.String, Schema.Unknown), ...thought }),
+  Schema.Struct({ toolResponse: Schema.Record(Schema.String, Schema.Unknown), ...thought }),
 ])
 
 export const ModelContent = Schema.Struct({

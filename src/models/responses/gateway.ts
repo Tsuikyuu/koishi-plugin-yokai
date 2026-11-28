@@ -37,6 +37,12 @@ const Output = Schema.Array(
       summary: Schema.Array(Schema.Struct({ type: Schema.Literal("summary_text"), text: Schema.String })),
       encrypted_content: Schema.NonEmptyString,
     }),
+    Schema.Struct({
+      type: Schema.Literal("web_search_call"),
+      id: Schema.NonEmptyString,
+      status: Schema.String,
+      action: Schema.optionalKey(Schema.Unknown),
+    }),
   ]),
 )
 const ResponseBody = Schema.Struct({ status: Schema.String, output: Schema.Array(Schema.Unknown) })
@@ -98,6 +104,10 @@ export const ModelGatewayResponses = (
               ...(config.reasoningMode === undefined ? {} : { mode: config.reasoningMode }),
               ...(config.reasoningContext === undefined ? {} : { context: config.reasoningContext }),
             }
+            const wireTools = [
+              ...(input.tools ?? []).map((tool) => ({ type: "function", ...tool, strict: false })),
+              ...(input.webAccess === true ? [{ type: "web_search" }] : []),
+            ]
             const raw = yield* http.postJson({
               url: `${config.baseUrl.replace(/\/+$/, "")}/responses`,
               apiKey: config.apiKey,
@@ -111,9 +121,7 @@ export const ModelGatewayResponses = (
                 input: items,
                 // 无服务端会话；工具循环显式携带加密推理上下文。
                 include: ["reasoning.encrypted_content"],
-                ...(input.tools === undefined
-                  ? {}
-                  : { tools: input.tools.map((tool) => ({ type: "function", ...tool, strict: false })) }),
+                ...(wireTools.length === 0 ? {} : { tools: wireTools }),
               },
             })
             const response = yield* Schema.decodeUnknownEffect(ResponseBody)(raw).pipe(Effect.mapError(invalid))

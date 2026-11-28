@@ -127,7 +127,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
       ) =>
         Effect.gen(function* () {
           const model = yield* modelLayer
-          const roleplay = ChannelRoleplayLive(config.timezone, routines, config.triggers).pipe(
+          const roleplay = ChannelRoleplayLive(config.timezone, routines, config.triggers, config.webAccess).pipe(
             Layer.provide(
               Layer.mergeAll(
                 model,

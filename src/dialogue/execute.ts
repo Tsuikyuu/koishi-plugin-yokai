@@ -60,6 +60,7 @@ export const ChannelRoleplayLive = (
   timezone: string,
   routines: CharacterRoutines["Service"] | undefined,
   groupTriggers?: GroupTriggerConfig,
+  webAccess: boolean = false,
 ) =>
   Layer.effect(
     ChannelRoleplay,
@@ -118,6 +119,7 @@ export const ChannelRoleplayLive = (
               routine,
               now: now.getTime(),
               attachments,
+              ...(webAccess ? { webAccess: true } : {}),
             }),
           catch: (error) => new InvalidReply({ reason: error instanceof Error ? error.message : "角色上下文组装失败" }),
         })
@@ -152,6 +154,7 @@ export const ChannelRoleplayLive = (
           notes.flatMap((note) => [note.id, ...note.relations.map((relation) => relation.note.id)]),
           timezone,
           options?.tryEnterCommit,
+          webAccess,
         ).pipe(
           Effect.provideService(ModelGateway, model),
           Effect.provideService(NotebookStore, notebook),

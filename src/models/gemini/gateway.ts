@@ -28,6 +28,20 @@ export const ModelGatewayGemini = (
             const instructions = input.messages
               .filter((message) => message.role === "system")
               .map((message) => ({ text: message.content }))
+            const wireTools = [
+              ...(input.tools === undefined
+                ? []
+                : [
+                    {
+                      functionDeclarations: input.tools.map((tool) => ({
+                        name: tool.name,
+                        description: tool.description,
+                        parametersJsonSchema: tool.parameters,
+                      })),
+                    },
+                  ]),
+              ...(input.webAccess === true ? [{ googleSearch: {} }, { urlContext: {} }] : []),
+            ]
             const raw = yield* http.postJson({
               url: `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`,
               apiKey: config.apiKey,
@@ -46,17 +60,10 @@ export const ModelGatewayGemini = (
                   ...(config.frequencyPenalty === undefined ? {} : { frequencyPenalty: config.frequencyPenalty }),
                 },
                 ...(config.safetySettings?.length ? { safetySettings: config.safetySettings } : {}),
-                ...(input.tools === undefined
-                  ? {}
-                  : {
-                      tools: [{
-                        functionDeclarations: input.tools.map((tool) => ({
-                          name: tool.name,
-                          description: tool.description,
-                          parametersJsonSchema: tool.parameters,
-                        })),
-                      }],
-                    }),
+                ...(wireTools.length === 0 ? {} : { tools: wireTools }),
+                ...(input.webAccess === true && input.tools !== undefined
+                  ? { toolConfig: { includeServerSideToolInvocations: true } }
+                  : {}),
               },
             })
             const response = yield* Schema.decodeUnknownEffect(GenerateContentResponse)(raw).pipe(Effect.mapError(invalid))

@@ -8,7 +8,11 @@ import { requestMessages } from "./messages"
 import { Completion, ToolCalls } from "./protocol"
 
 export const ModelGatewayChatCompletions = (
-  config: ChatCompletionsConfig & { readonly baseUrl: string; readonly reasoningEffort?: ReasoningEffort },
+  config: ChatCompletionsConfig & {
+    readonly baseUrl: string
+    readonly reasoningEffort?: ReasoningEffort
+    readonly webTools?: ReadonlyArray<unknown>
+  },
   // DeepSeek Flash 原生支持图片；具体模型由调用方按模型目录声明覆盖。
   capabilities: ModelCapabilities = { imageInput: true },
 ) =>
@@ -21,6 +25,10 @@ export const ModelGatewayChatCompletions = (
         generate: Effect.fn("ModelGatewayChatCompletions.generate")(
           function* (input) {
             const messages = yield* requestMessages(input)
+            const wireTools = [
+              ...(input.tools ?? []).map((tool) => ({ type: "function", function: tool })),
+              ...(input.webAccess === true ? (config.webTools ?? []) : []),
+            ]
             const raw = yield* http.postJson({
               url: `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`,
               apiKey: config.apiKey,
@@ -33,9 +41,7 @@ export const ModelGatewayChatCompletions = (
                 ...(config.maxOutputTokens === undefined ? {} : { max_tokens: config.maxOutputTokens }),
                 ...(config.stopSequences?.length ? { stop: config.stopSequences } : {}),
                 messages,
-                ...(input.tools === undefined
-                  ? {}
-                  : { tools: input.tools.map((tool) => ({ type: "function", function: tool })) }),
+                ...(wireTools.length === 0 ? {} : { tools: wireTools }),
               },
             })
             const completion = yield* Schema.decodeUnknownEffect(Completion)(raw).pipe(
