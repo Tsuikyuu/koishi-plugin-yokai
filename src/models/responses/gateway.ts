@@ -46,9 +46,14 @@ const Output = Schema.Array(
   ]),
 )
 const ResponseBody = Schema.Struct({ status: Schema.String, output: Schema.Array(Schema.Unknown) })
+const StreamEnvelope = Schema.Struct({
+  type: Schema.NonEmptyString,
+  response: Schema.optionalKey(Schema.Unknown),
+})
 const Continuation = Schema.Struct({ api: Schema.Literal("openai-responses"), output: Output })
 const invalid = () => new ModelError({ kind: "InvalidResponse" })
 const incomplete = () => new ModelError({ kind: "IncompleteResponse" })
+const decodeEnvelope = Schema.decodeUnknownEffect(Schema.fromJsonString(StreamEnvelope))
 
 const describeWebSearchCalls = (output: typeof Output.Type): string | undefined => {
   const searches = output.filter((item) => item.type === "web_search_call")
@@ -118,75 +123,97 @@ export const ModelGatewayResponses = (
       const http = yield* ModelHttp
       return ModelGateway.of({
         capabilities,
-        generate: Effect.fn("ModelGatewayResponses.generate")(
-          function* (input) {
-            const items = yield* requestInput(input)
-            const reasoning = {
-              ...(config.reasoningEffort === undefined ? {} : { effort: config.reasoningEffort }),
-              ...(config.reasoningMode === undefined ? {} : { mode: config.reasoningMode }),
-              ...(config.reasoningContext === undefined ? {} : { context: config.reasoningContext }),
+        generate: Effect.fn("ModelGatewayResponses.generate")(function* (input) {
+          const items = yield* requestInput(input)
+          const reasoning = {
+            ...(config.reasoningEffort === undefined ? {} : { effort: config.reasoningEffort }),
+            ...(config.reasoningMode === undefined ? {} : { mode: config.reasoningMode }),
+            ...(config.reasoningContext === undefined ? {} : { context: config.reasoningContext }),
+          }
+          const wireTools = [
+            ...(input.tools ?? []).map((tool) => ({ type: "function", ...tool, strict: false })),
+            ...(input.webAccess === true ? [{ type: "web_search" }] : []),
+          ]
+          const events = yield* http.postSse({
+            url: `${config.baseUrl.replace(/\/+$/, "")}/responses`,
+            apiKey: config.apiKey,
+            idleTimeoutMs: config.timeoutMs,
+            body: {
+              model: config.model,
+              stream: true,
+              store: false,
+              ...(Object.keys(reasoning).length === 0 ? {} : { reasoning }),
+              ...(config.maxOutputTokens === undefined ? {} : { max_output_tokens: config.maxOutputTokens }),
+              ...(config.verbosity === undefined ? {} : { text: { verbosity: config.verbosity } }),
+              input: items,
+              // 无服务端会话；工具循环显式携带加密推理上下文。
+              include: ["reasoning.encrypted_content"],
+              ...(wireTools.length === 0 ? {} : { tools: wireTools }),
+            },
+          })
+          if (events.length === 0) return yield* Effect.fail(invalid())
+          let sawDone = false
+          let hasCompleted = false
+          let completedPayload: unknown
+          for (const event of events) {
+            if (sawDone) return yield* Effect.fail(invalid())
+            if (event.data === "[DONE]") {
+              sawDone = true
+              continue
             }
-            const wireTools = [
-              ...(input.tools ?? []).map((tool) => ({ type: "function", ...tool, strict: false })),
-              ...(input.webAccess === true ? [{ type: "web_search" }] : []),
-            ]
-            const raw = yield* http.postJson({
-              url: `${config.baseUrl.replace(/\/+$/, "")}/responses`,
-              apiKey: config.apiKey,
-              body: {
-                model: config.model,
-                stream: false,
-                store: false,
-                ...(Object.keys(reasoning).length === 0 ? {} : { reasoning }),
-                ...(config.maxOutputTokens === undefined ? {} : { max_output_tokens: config.maxOutputTokens }),
-                ...(config.verbosity === undefined ? {} : { text: { verbosity: config.verbosity } }),
-                input: items,
-                // 无服务端会话；工具循环显式携带加密推理上下文。
-                include: ["reasoning.encrypted_content"],
-                ...(wireTools.length === 0 ? {} : { tools: wireTools }),
-              },
-            })
-            const response = yield* Schema.decodeUnknownEffect(ResponseBody)(raw).pipe(Effect.mapError(invalid))
-            if (response.status !== "completed") return yield* Effect.fail(incomplete())
-            const output = yield* Schema.decodeUnknownEffect(Output)(response.output).pipe(Effect.mapError(invalid))
-            const searchSummary = describeWebSearchCalls(output)
-            if (searchSummary !== undefined) yield* Effect.logDebug(searchSummary)
-            const messages = output.filter((item) => item.type === "message")
-            const calls = output.filter((item) => item.type === "function_call")
+            const envelope = yield* decodeEnvelope(event.data).pipe(Effect.mapError(invalid))
             if (
-              messages.some(
-                (message) => message.status !== "completed" || message.content.some((part) => part.type === "refusal"),
-              ) ||
-              calls.some((call) => call.status !== undefined && call.status !== "completed")
+              envelope.type === "error" ||
+              envelope.type === "response.failed" ||
+              envelope.type === "response.incomplete"
             ) {
               return yield* Effect.fail(incomplete())
             }
-            const text = messages
-              .flatMap((message) => message.content.flatMap((part) => (part.type === "output_text" ? [part.text] : [])))
-              .join("")
-            if (Arr.isArrayNonEmpty(calls)) {
-              if (input.tools === undefined) return yield* Effect.fail(incomplete())
-              const tools = input.tools
-              if (
-                new Set(calls.map((call) => call.call_id)).size !== calls.length ||
-                calls.some((call) => !tools.some((tool) => tool.name === call.name))
-              )
-                return yield* Effect.fail(invalid())
-              return {
-                text,
-                toolCalls: Arr.map(calls, (call) => ({ id: call.call_id, name: call.name, arguments: call.arguments })),
-                continuation: Redacted.make({ api: "openai-responses", output }),
-              }
+            if (envelope.type === "response.completed") {
+              if (hasCompleted) return yield* Effect.fail(invalid())
+              hasCompleted = true
+              completedPayload = envelope.response
             }
-            if (text.trim() === "") return yield* Effect.fail(invalid())
-            return { text }
-          },
-          (effect) =>
-            effect.pipe(
-              Effect.timeout(config.timeoutMs),
-              Effect.catchTag("TimeoutError", () => Effect.fail(new ModelError({ kind: "Timeout" }))),
-            ),
-        ),
+          }
+          if (!hasCompleted) return yield* Effect.fail(incomplete())
+          const response = yield* Schema.decodeUnknownEffect(ResponseBody)(completedPayload).pipe(
+            Effect.mapError(invalid),
+          )
+          if (response.status !== "completed") return yield* Effect.fail(incomplete())
+          const output = yield* Schema.decodeUnknownEffect(Output)(response.output).pipe(Effect.mapError(invalid))
+          const searchSummary = describeWebSearchCalls(output)
+          if (searchSummary !== undefined) yield* Effect.logDebug(searchSummary)
+          const messages = output.filter((item) => item.type === "message")
+          const calls = output.filter((item) => item.type === "function_call")
+          if (
+            messages.some(
+              (message) => message.status !== "completed" || message.content.some((part) => part.type === "refusal"),
+            ) ||
+            calls.some((call) => call.status !== undefined && call.status !== "completed")
+          ) {
+            return yield* Effect.fail(incomplete())
+          }
+          const text = messages
+            .flatMap((message) => message.content.flatMap((part) => (part.type === "output_text" ? [part.text] : [])))
+            .join("")
+          if (Arr.isArrayNonEmpty(calls)) {
+            if (input.tools === undefined) return yield* Effect.fail(incomplete())
+            const tools = input.tools
+            if (
+              new Set(calls.map((call) => call.call_id)).size !== calls.length ||
+              calls.some((call) => !tools.some((tool) => tool.name === call.name))
+            ) {
+              return yield* Effect.fail(invalid())
+            }
+            return {
+              text,
+              toolCalls: Arr.map(calls, (call) => ({ id: call.call_id, name: call.name, arguments: call.arguments })),
+              continuation: Redacted.make({ api: "openai-responses", output }),
+            }
+          }
+          if (text.trim() === "") return yield* Effect.fail(invalid())
+          return { text }
+        }),
       })
     }),
   )

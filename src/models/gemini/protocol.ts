@@ -10,7 +10,7 @@ const thought = {
   thought: Schema.optionalKey(Schema.Boolean),
   thoughtSignature: Schema.optionalKey(Schema.String),
 }
-const Part = Schema.Union([
+export const Part = Schema.Union([
   Schema.Struct({ text: Schema.String, ...thought }),
   Schema.Struct({ functionCall: FunctionCall, ...thought }),
   Schema.Struct({ toolCall: Schema.Record(Schema.String, Schema.Unknown), ...thought }),
@@ -20,6 +20,10 @@ const Part = Schema.Union([
 export const ModelContent = Schema.Struct({
   role: Schema.optionalKey(Schema.Literal("model")),
   parts: Schema.NonEmptyArray(Part),
+})
+export const StreamContentChunk = Schema.Struct({
+  role: Schema.optionalKey(Schema.Literal("model")),
+  parts: Schema.optionalKey(Schema.Array(Part)),
 })
 export const Continuation = Schema.Struct({
   api: Schema.Literal("gemini-generate-content"),

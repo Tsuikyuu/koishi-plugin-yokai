@@ -7,13 +7,19 @@ export interface ModelHttpRequest {
   readonly auth?: "bearer" | "x-goog-api-key"
 }
 
-export interface ModelHttpPostRequest extends ModelHttpRequest {
+export interface ModelHttpStreamRequest extends ModelHttpRequest {
   readonly body: unknown
+  readonly idleTimeoutMs: number
+}
+
+export interface SseEvent {
+  readonly event?: string
+  readonly data: string
 }
 
 export interface ModelHttpService {
   readonly getJson: (request: ModelHttpRequest) => Effect.Effect<unknown, ModelError>
-  readonly postJson: (request: ModelHttpPostRequest) => Effect.Effect<unknown, ModelError>
+  readonly postSse: (request: ModelHttpStreamRequest) => Effect.Effect<ReadonlyArray<SseEvent>, ModelError>
 }
 
 export class ModelHttp extends Context.Service<ModelHttp, ModelHttpService>()("yokai/models/ModelHttp") {}

@@ -24,6 +24,7 @@ const deferred = <A>() => {
 }
 const RequestBody = Schema.Struct({
   model: Schema.String,
+  stream: Schema.Literal(true),
   messages: Schema.Array(Schema.Struct({ role: Schema.String, content: Schema.String })),
   tools: Schema.optionalKey(Schema.Array(Schema.Unknown)),
   temperature: Schema.optionalKey(Schema.Number),
@@ -39,8 +40,10 @@ const readRequest = async (request: IncomingMessage) => {
   return Schema.decodeUnknownSync(RequestBody)(JSON.parse(Buffer.concat(chunks).toString("utf8")))
 }
 const complete = (call: Call, content: string) => {
-  call.response.setHeader("Content-Type", "application/json")
-  call.response.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] }))
+  call.response.setHeader("Content-Type", "text/event-stream; charset=utf-8")
+  const delta = { choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] }
+  const stop = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }
+  call.response.end(`data: ${JSON.stringify(delta)}\n\ndata: ${JSON.stringify(stop)}\n\ndata: [DONE]\n\n`)
 }
 const routine = JSON.stringify({ entries: [{ start: "00:00", end: "24:00", activity: "reading" }] })
 const preset = (
@@ -1207,7 +1210,7 @@ test(
         )
         return
       }
-      if (request.method === "POST" && request.url === "/v1beta/models/gemini-test:generateContent") {
+      if (request.method === "POST" && request.url === "/v1beta/models/gemini-test:streamGenerateContent?alt=sse") {
         const chunks: Buffer[] = []
         request.on("data", (chunk: Buffer) => chunks.push(chunk))
         request.on("end", () => {
@@ -1216,7 +1219,10 @@ test(
             body.tools === undefined
               ? routine
               : "<response><think/><actions><message>gemini ready</message></actions><status/></response>"
-          response.end(JSON.stringify({ candidates: [{ finishReason: "STOP", content: { role: "model", parts: [{ text }] } }] }))
+          response.setHeader("Content-Type", "text/event-stream; charset=utf-8")
+          response.end(
+            `data: ${JSON.stringify({ candidates: [{ finishReason: "STOP", content: { role: "model", parts: [{ text }] } }] })}\n\n`,
+          )
         })
         return
       }
@@ -1277,7 +1283,7 @@ test(
     await f.receive("first")
     assert.deepEqual(f.sent, ["gemini ready"])
     assert.ok(geminiRequests.includes("GET /v1beta/models"))
-    assert.ok(geminiRequests.includes("POST /v1beta/models/gemini-test:generateContent"))
+    assert.ok(geminiRequests.includes("POST /v1beta/models/gemini-test:streamGenerateContent?alt=sse"))
 
     fork.dispose()
     await f.ctx.lifecycle.flush()

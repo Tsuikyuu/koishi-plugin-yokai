@@ -22,7 +22,7 @@ export interface SafetySetting {
   readonly threshold: (typeof SafetyThresholds)[number]
 }
 
-// baseUrl 包含 API 版本（默认 /v1beta），不含 /models 或 :generateContent。
+// baseUrl 包含 API 版本（默认 /v1beta），不含 /models 或 :streamGenerateContent。
 export interface GeminiConfig {
   readonly model: string
   readonly apiKey: Redacted.Redacted<string>

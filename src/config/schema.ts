@@ -18,7 +18,7 @@ const provider = {
   timeoutMs: Schema.natural()
     .min(1)
     .default(60000)
-    .description("单次模型调用总超时（毫秒），同时遵守 Koishi HTTP 超时设置"),
+    .description("模型流式响应的首包及块间最大空闲超时（毫秒），同时遵守 Koishi HTTP 超时设置"),
 }
 
 export const Config: Schema<any, Config> = Schema.intersect([
