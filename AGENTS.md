@@ -1,6 +1,6 @@
 # 仓库协作规则
 
-本仓库是处于设计阶段的 AI Roleplay 机器人项目。以下规则适用于整个仓库。
+本仓库是基于 Koishi 的 AI Roleplay 机器人插件项目，当前处于内部持续迭代阶段。以下规则适用于整个仓库。
 
 ## 角色扮演与运行信息边界
 
@@ -29,27 +29,27 @@
 
 - 优先使用纯函数，以显式输入和返回值表达数据转换，避免隐藏依赖和共享可变状态。
 - 保持数据流不可变：不修改传入参数或共享数据，通过返回新值表达状态变化。
-- 避免引入副作用；使用Effect处理各种副作用
+- 避免引入副作用；使用 Effect 处理各种副作用与类型化错误，`Effect.try` / `Effect.tryPromise` 仅包裹最小外部调用，不以 `throw` / `new Error` 作为内部业务控制流。
+- 禁止使用非空断言（`!`）及跳过校验的类型断言（`as T`、`as any`、`<T>expr`），仅允许 `as const` 与 `satisfies`。
 
-## Koishi 迁移约束
+## Koishi 集成与运行时规范
 
-- Config Schema 只管理原 config.yml 的配置；角色预设正文仍为文件，不内联到配置。
-- 角色预设和模型调用记录位于 Koishi 项目 ./data/yokai 下，保持原文件格式与角色业务语义。
-- 使用 Koishi Session、Bot 跨平台能力，不创建自有平台适配器或连接注册层。
-- 数据库使用 ctx.model 与 ctx.database；网络通过 Effect 包裹 ctx.http；终端日志通过 Effect 包裹 ctx.logger。
-- 优先使用 Koishi 能力；Effect 负责副作用组合与取消。
-- 遵守零状态和可逆性：不在模块全局保存可变运行状态；实例资源归属当前 ctx；卸载、重载与服务移除完整释放监听、任务和请求。
+- Config Schema 只管理插件运行配置；角色预设正文作为独立文件存放在 Koishi 项目的 `./data/yokai` 下（含模型调用记录等运行数据），不内联到配置项中。
+- 直接使用 Koishi 的 `Session`、`Bot` 跨平台能力，不创建自有平台适配器或连接注册层。
+- 数据库使用 `ctx.model` 与 `ctx.database`；网络通过 Effect 包裹 `ctx.http`；终端日志通过 Effect 包裹 `ctx.logger`。
+- 优先使用 Koishi 原生能力，使用 Effect 负责副作用组合、并发控制与取消。
+- 遵守零状态与可逆性：不在模块全局保存可变运行状态；实例资源归属当前 `ctx`；插件卸载、重载与服务移除时完整释放监听、定时任务和在途请求。
 
-## 功能目录与依赖边界
+## 模块化组织与依赖边界
 
-- 按 characters、channels、dialogue、notebook、scheduling、models 等功能组织；同一功能的数据、契约、实现及表定义就近放置。
-- 不再建立横跨功能的 domain/application/infrastructure 目录，也不在每个功能内部复制这套分层。
-- 协议与实现仍分文件。跨模块直接导入所属文件，不建立全局类型或服务聚合出口。
-- 功能模块之间保持单向依赖；不得反向依赖 config、runtime 或插件入口。跨模块编排放入 dialogue 或 runtime。
-- 原生数据库表契约与注册归所属功能，统一注册和依赖组装放在 runtime。
-- 角色状态及日常生成属于 characters；频道历史只接收历史查询条件；具体回复工具与短期唤醒策略属于 dialogue；scheduling 保持通用任务语义。
+- `src/` 下除插件唯一入口 `src/index.ts`、配置解析 `config` 与运行时组装根 `runtime` 外，其余代码按业务语义垂直划分为功能模块；同一业务概念的数据、契约、实现及表定义就近放置。
+- 当单一功能模块随业务演进膨胀时，按业务子概念继续划分子目录或拆分为新的顶层功能模块；禁止建立 `domain`、`application`、`infrastructure` 等按技术职责切分的水平分层目录。
+- 协议与实现分文件存放；跨文件直接导入目标所属文件，禁止使用 `index.ts` 桶文件（Barrel）或建立全局类型、服务聚合出口。
+- 功能模块之间必须构成有向无环图（DAG），保持单向依赖，且不得反向依赖 `config`、`runtime` 或 `src/index.ts`。
+- 基础与通用能力模块保持职责单一，不耦合具体的角色设定或对话策略；跨模块业务协作由上层业务模块单向编排，数据库表的统一注册与全局依赖组装收敛在 `runtime`。
 
-## 版本与更新日志
+## 迭代验证与更新日志
 
-- 当前阶段暂不进行任何公开发布，保持 `package.json` 中 `"private": true`，不修改 `package.json` 的 `version` 字段。
-- 以日期（`YYYY-MM-DD`）作为内部版本标识维护根目录 `CHANGELOG.md`，每次完成功能、修复或重要重构后按日期归档记录变更内容。
+- 代码变更需保持 `npm run lint`、类型检查与 `test/` 下的单元及架构测试通过。
+- 当前阶段暂不公开发布，保持 `package.json` 中 `"private": true`，不修改 `package.json` 的 `version` 字段。
+- 以日期（`YYYY-MM-DD`）作为内部版本标识维护根目录 `CHANGELOG.md`，完成功能、修复或重要重构后按日期归档记录变更内容。
