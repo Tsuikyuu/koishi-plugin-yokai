@@ -8,19 +8,21 @@ import { AppConfig } from "./validation"
 import { ConfigurationError } from "./error"
 import type { Config } from "./config"
 import type { ResolvedModelConfig } from "./resolved-model"
-import type { Provider } from "../models/provider"
 
 const fail = (field: string, reason: string) => new ConfigurationError({ path: "yokai", field, reason })
 
 export const resolveModel = Effect.fn("Yokai.resolveModel")(function* (
-  raw: Config["models"],
+  raw: unknown,
 ): Effect.fn.Return<ResolvedModelConfig, ConfigurationError> {
   const models = yield* Schema.decodeUnknownEffect(AppConfig.fields.models, { onExcessProperty: "error" })(raw).pipe(
     Effect.mapError(() => fail("models", "模型配置不符合契约")),
   )
   const selected = models.default?.trim()
   if (!selected) return yield* Effect.fail(fail("models.default", "尚未选择模型"))
-  const provider = selected.slice(0, selected.indexOf("/")) as Provider
+  const provider = selected.slice(0, selected.indexOf("/"))
+  if (provider !== "deepseek" && provider !== "openai" && provider !== "gemini") {
+    return yield* Effect.fail(fail("models.default", "不支持的模型供应商"))
+  }
   const settings = models[provider]
   if (!settings) return yield* Effect.fail(fail(`models.${provider}`, "缺少所选模型的供应商配置"))
   const { apiKey } = settings

@@ -322,8 +322,10 @@ test("model text stays plain text while an explicit quote remains a native quote
     elements.map((element) => element.type),
     ["quote", "text"],
   )
+  const firstPart = quoted.parts[0]
+  assert.ok(firstPart && firstPart.type === "text")
   assert.equal(elements[0]?.attrs.id, quoted.quote)
-  assert.equal(elements[1]?.toString(true), (quoted.parts[0] as { text: string }).text)
+  assert.equal(elements[1]?.toString(true), firstPart.text)
 })
 
 test("empty channel backfills recent platform history once before recording the first incoming message", async () => {

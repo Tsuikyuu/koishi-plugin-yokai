@@ -244,7 +244,7 @@ test("DeepSeek validates sampling bounds and keeps its reasoning settings indepe
   ]) {
     const models = { default: "deepseek/deepseek-v4-pro", deepseek: { apiKey: "fixture-secret", ...settings } }
     assert.throws(() => Config({ ...config, models }))
-    assert.equal((await Effect.runPromiseExit(resolveModel(models as Config["models"])))._tag, "Failure")
+    assert.equal((await Effect.runPromiseExit(resolveModel(models)))._tag, "Failure")
   }
 })
 
@@ -312,7 +312,7 @@ test("OpenAI rejects invalid Responses controls and the unsupported Chat Complet
   ]) {
     const models = { default: "openai/gpt-test", openai: { api: "responses", apiKey: "fixture-secret", ...settings } }
     assert.throws(() => Config({ models }))
-    assert.equal((await Effect.runPromiseExit(resolveModel(models as Config["models"])))._tag, "Failure")
+    assert.equal((await Effect.runPromiseExit(resolveModel(models)))._tag, "Failure")
   }
 })
 
@@ -367,6 +367,6 @@ test("Gemini rejects invalid generation settings before sending a request", asyn
     ] },
   ]) {
     const models = { default: "gemini/gemini-test", gemini: { apiKey: "fixture-secret", ...settings } }
-    assert.equal((await Effect.runPromiseExit(resolveModel(models as Config["models"])))._tag, "Failure")
+    assert.equal((await Effect.runPromiseExit(resolveModel(models)))._tag, "Failure")
   }
 })

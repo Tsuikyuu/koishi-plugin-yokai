@@ -31,7 +31,8 @@ export const container = (node: Node) => {
   return node.children
 }
 export const text = (node: Node) => {
-  if (node.children.length !== 0) invalid(`<${node.name}> 内不允许嵌套子元素 <${node.children[0]!.name}>`)
+  const firstChild = node.children[0]
+  if (firstChild !== undefined) invalid(`<${node.name}> 内不允许嵌套子元素 <${firstChild.name}>`)
   return node.text
 }
 

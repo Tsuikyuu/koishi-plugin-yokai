@@ -813,8 +813,10 @@ test("outboundPacingMs scales with bubble length and multi-bubble turns pace con
       assert.equal(sent.length, 2)
       assert.equal(timestamps.length, 2)
       // 首条立即发出，第二条经过打字停顿再发出
-      assert.ok(timestamps[0]! - startedAt < 250)
-      assert.ok(timestamps[1]! - timestamps[0]! >= 450)
+      const [firstAt, secondAt] = timestamps
+      assert.ok(firstAt !== undefined && secondAt !== undefined)
+      assert.ok(firstAt - startedAt < 250)
+      assert.ok(secondAt - firstAt >= 450)
     } finally {
       await baseRuntime.dispose()
     }

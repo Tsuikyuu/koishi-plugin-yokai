@@ -19,7 +19,8 @@ const trimParts = (segments: ReadonlyArray<MessageSegment>): ReadonlyArray<Outbo
   const first = segments.findIndex((segment) => "text" in segment)
   let last = -1
   for (let index = segments.length - 1; index >= 0; index--) {
-    if ("text" in segments[index]!) {
+    const candidate = segments[index]
+    if (candidate !== undefined && "text" in candidate) {
       last = index
       break
     }

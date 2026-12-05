@@ -146,6 +146,7 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
           const [elapsed, value] = yield* Effect.timed(executeWakeUpTool(channel, timezone, item.args))
           const content = JSON.stringify(value)
           return {
+            callId: item.call.id,
             content,
             noteIds: [],
             summary: `[${item.call.id}] wake-up[${item.args.operation}]（${Math.round(Duration.toMillis(elapsed))}ms） -> ${previewText(content)}`,
@@ -159,6 +160,7 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
         const totalNotes = pages.reduce((sum, page) => sum + page.notes.length, 0)
         const content = JSON.stringify({ results: pages })
         return {
+          callId: item.call.id,
           content,
           noteIds: pages.flatMap((page) =>
             page.notes.flatMap((note) => [note.id, ...note.relations.map((relation) => relation.note.id)]),
@@ -170,10 +172,10 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
 
     yield* Effect.logDebug(`第 ${round} 轮工具执行完成：${results.map((result) => result.summary).join("; ")}`)
     noteIds = [...noteIds, ...results.flatMap((result) => result.noteIds)]
-    const toolMessages: ReadonlyArray<ModelMessage> = calls.map(({ call }, index) => ({
+    const toolMessages: ReadonlyArray<ModelMessage> = results.map((result) => ({
       role: "tool",
-      toolCallId: call.id,
-      content: results[index]!.content,
+      toolCallId: result.callId,
+      content: result.content,
     }))
     input = {
       ...input,

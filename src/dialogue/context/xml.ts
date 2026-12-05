@@ -6,17 +6,22 @@ export interface KnownStickerView {
 }
 
 export const escapeXml = (text: string): string =>
-  text.replace(
-    /[&<>"']/g,
-    (char) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&apos;",
-      })[char]!,
-  )
+  text.replace(/[&<>"']/g, (char) => {
+    switch (char) {
+      case "&":
+        return "&amp;"
+      case "<":
+        return "&lt;"
+      case ">":
+        return "&gt;"
+      case '"':
+        return "&quot;"
+      case "'":
+        return "&apos;"
+      default:
+        return char
+    }
+  })
 export const element = (tag: string, text: string) => `<${tag}>${escapeXml(text)}</${tag}>`
 
 // refs 的键为 `${messageId}:${partIndex}`；只有本轮实际附带画面的图片带 ref，已知角色表情包直接回显语义。

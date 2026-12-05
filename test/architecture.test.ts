@@ -115,3 +115,32 @@ test("replaceable service protocols only import contract constructors at runtime
     }
   }
 })
+
+test("repository forbids non-null assertions and type casts while allowing as const and satisfies", async () => {
+  const testRoot = resolve(__dirname, "../test")
+  const scanDir = async (dir: string, label: string) => {
+    const files = (await readdir(dir, { recursive: true })).filter((path) => path.endsWith(".ts")).map(portable)
+    const violations: string[] = []
+    for (const path of files) {
+      const filename = join(dir, path)
+      const source = ts.createSourceFile(filename, await readFile(filename, "utf8"), ts.ScriptTarget.Latest, true)
+      const visit = (node: ts.Node) => {
+        if (ts.isNonNullExpression(node)) {
+          const pos = source.getLineAndCharacterOfPosition(node.getStart(source))
+          violations.push(`${label}/${path}:${pos.line + 1}:${pos.character + 1} non-null assertion`)
+        } else if (
+          (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) &&
+          !ts.isConstTypeReference(node.type)
+        ) {
+          const pos = source.getLineAndCharacterOfPosition(node.getStart(source))
+          violations.push(`${label}/${path}:${pos.line + 1}:${pos.character + 1} type assertion`)
+        }
+        ts.forEachChild(node, visit)
+      }
+      visit(source)
+    }
+    return violations
+  }
+  const found = [...(await scanDir(root, "src")), ...(await scanDir(testRoot, "test"))]
+  assert.deepEqual(found, [])
+})

@@ -1081,7 +1081,9 @@ test(
     assert.ok(debugRecords.some((line) => line.includes("模型最终输出：")))
     const tracesAfterEnable = await listTraceDirs()
     assert.equal(tracesAfterEnable.length, 1)
-    const traceFiles = await readdir(join(logsDir, tracesAfterEnable[0]!))
+    const firstTraceDir = tracesAfterEnable[0]
+    assert.ok(firstTraceDir)
+    const traceFiles = await readdir(join(logsDir, firstTraceDir))
     assert.deepEqual([...traceFiles].sort(), ["input.json", "result.json"])
 
     // 3. 重新关闭 debug：不再输出新的 debug 日志，也不再新增调用记录文件
@@ -1214,9 +1216,11 @@ test(
         const chunks: Buffer[] = []
         request.on("data", (chunk: Buffer) => chunks.push(chunk))
         request.on("end", () => {
-          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { tools?: unknown }
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+          const hasTools =
+            typeof parsed === "object" && parsed !== null && "tools" in parsed && parsed.tools !== undefined
           const text =
-            body.tools === undefined
+            !hasTools
               ? routine
               : "<response><think/><actions><message>gemini ready</message></actions><status/></response>"
           response.setHeader("Content-Type", "text/event-stream; charset=utf-8")

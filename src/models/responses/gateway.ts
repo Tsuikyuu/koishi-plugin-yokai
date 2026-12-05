@@ -55,22 +55,25 @@ const invalid = () => new ModelError({ kind: "InvalidResponse" })
 const incomplete = () => new ModelError({ kind: "IncompleteResponse" })
 const decodeEnvelope = Schema.decodeUnknownEffect(Schema.fromJsonString(StreamEnvelope))
 
+const getProp = (target: unknown, key: string): unknown =>
+  typeof target === "object" && target !== null && !Array.isArray(target) ? Reflect.get(target, key) : undefined
+
 const describeWebSearchCalls = (output: typeof Output.Type): string | undefined => {
   const searches = output.filter((item) => item.type === "web_search_call")
   if (searches.length === 0) return undefined
   const formatted = searches.map((item) => {
-    const action =
-      typeof item.action === "object" && item.action !== null && !Array.isArray(item.action)
-        ? (item.action as Readonly<Record<string, unknown>>)
-        : undefined
-    const kind = typeof action?.type === "string" ? action.type : "web_search"
+    const typeValue = getProp(item.action, "type")
+    const urlValue = getProp(item.action, "url")
+    const queriesValue = getProp(item.action, "queries")
+    const queryValue = getProp(item.action, "query")
+    const kind = typeof typeValue === "string" ? typeValue : "web_search"
     const detail =
-      typeof action?.url === "string"
-        ? ` ${action.url}`
-        : Array.isArray(action?.queries)
-          ? ` queries=${JSON.stringify(action.queries)}`
-          : typeof action?.query === "string"
-            ? ` query=${JSON.stringify(action.query)}`
+      typeof urlValue === "string"
+        ? ` ${urlValue}`
+        : Array.isArray(queriesValue)
+          ? ` queries=${JSON.stringify(queriesValue)}`
+          : typeof queryValue === "string"
+            ? ` query=${JSON.stringify(queryValue)}`
             : ""
     return `[${item.id}] ${kind}(${item.status})${detail}`
   })

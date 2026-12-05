@@ -70,9 +70,9 @@ export const ModelGatewayChatCompletions = (
             }
             const chunk = yield* decodeChunk(event.data).pipe(Effect.mapError(invalid))
             if (chunk.error != null) return yield* Effect.fail(incomplete())
-            if (chunk.choices.length === 0) continue
-            if (chunk.choices.length > 1) return yield* Effect.fail(invalid())
-            const choice = chunk.choices[0]!
+            const [choice, ...extraChoices] = chunk.choices
+            if (choice === undefined) continue
+            if (extraChoices.length > 0) return yield* Effect.fail(invalid())
             if (choice.index !== undefined && choice.index !== 0) return yield* Effect.fail(invalid())
             const { delta } = choice
             if (delta.role != null && delta.role !== "assistant") return yield* Effect.fail(invalid())

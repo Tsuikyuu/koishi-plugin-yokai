@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import test, { type TestContext } from "node:test"
 import { App, HTTP } from "koishi"
-import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted, References } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted, References, Schema } from "effect"
 import { ModelGateway } from "../src/models/gateway"
 import type { ModelInput } from "../src/models/model"
 import { ModelGatewayDeepSeek } from "../src/models/deepseek/gateway"
@@ -328,7 +328,8 @@ test("DeepSeek reassembles streamed reasoning and tool_calls across chunks witho
   ]
   const { app, baseUrl } = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      const next = streams[bodies.length]!
+      const next = streams[bodies.length]
+      assert.ok(next)
       bodies.push(body)
       sse(response, next)
     })
@@ -904,7 +905,13 @@ test("Gemini uses native SSE streaming, system instructions and API-key headers 
 })
 
 test("Gemini preserves signed parts across streamed chunks and matches parallel tool results across rounds", async (t) => {
-  const bodies: { contents: unknown[]; tools: unknown; generationConfig: unknown; safetySettings?: unknown }[] = []
+  const GeminiCallBody = Schema.Struct({
+    contents: Schema.Array(Schema.Unknown),
+    tools: Schema.optionalKey(Schema.Unknown),
+    generationConfig: Schema.Unknown,
+    safetySettings: Schema.optionalKey(Schema.Unknown),
+  })
+  const bodies: Array<typeof GeminiCallBody.Type> = []
   const expectedFirstParts = [
     { text: "provider-secret", thought: true },
     { text: "checking", thoughtSignature: "text-signature" },
@@ -917,7 +924,7 @@ test("Gemini preserves signed parts across streamed chunks and matches parallel 
   const nextParts = [{ functionCall: { name: "notebook-query" }, thoughtSignature: "next-signature" }]
   const { app, baseUrl } = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      bodies.push(body as (typeof bodies)[number])
+      bodies.push(Schema.decodeUnknownSync(GeminiCallBody)(body))
       if (bodies.length === 1) {
         geminiSse(response, [
           { candidates: [{ content: { role: "model", parts: [{ text: "provider-", thought: true }] } }] },
@@ -1043,8 +1050,10 @@ test("Gemini preserves signed parts across streamed chunks and matches parallel 
       ],
     },
   ])
+  const secondBody = bodies[1]
+  assert.ok(secondBody)
   assert.deepEqual(bodies[2]?.contents, [
-    ...bodies[1]!.contents,
+    ...secondBody.contents,
     { role: "model", parts: nextParts },
     { role: "user", parts: [{ functionResponse: { name: "notebook-query", response: { output: "last result" } } }] },
   ])
@@ -1087,7 +1096,8 @@ test("Gemini model catalog paginates, filters generation models and registers dr
     assert.equal(request.method, "GET")
     assert.equal(request.headers["x-goog-api-key"], "private-api-key")
     assert.equal(request.headers.authorization, undefined)
-    requests.push(request.url!)
+    assert.ok(request.url)
+    requests.push(request.url)
     json(
       response,
       requests.length === 1
@@ -1171,7 +1181,7 @@ test("reactive catalog updates discover new credentials and cancel obsolete or d
     assert.equal(request.headers["x-goog-api-key"], "updated-key")
     json(response, { models: [{ name: "models/new-model", supportedGenerationMethods: ["generateContent"] }] })
   })
-  const options = () => (app.schema.get(ModelSchemaName).list ?? []).map((option) => option.value as string)
+  const options = () => (app.schema.get(ModelSchemaName).list ?? []).map((option) => String(option.value))
   const waitForOptions = (expected: readonly string[]) => {
     if (JSON.stringify(options()) === JSON.stringify(expected)) return Promise.resolve()
     return new Promise<void>((resolve) => {
@@ -1322,10 +1332,16 @@ test("DeepSeek encodes inline images and reports content-safety refusals as inco
 })
 
 test("Gemini and Responses map inline image parts to their native content blocks", async (t) => {
-  const geminiBodies: unknown[] = []
+  const GeminiImageBody = Schema.Struct({
+    contents: Schema.Array(Schema.Struct({ parts: Schema.Array(Schema.Unknown) })),
+  })
+  const ResponsesImageBody = Schema.Struct({
+    input: Schema.Array(Schema.Struct({ content: Schema.Array(Schema.Unknown) })),
+  })
+  const geminiBodies: Array<typeof GeminiImageBody.Type> = []
   const geminiFixture = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      geminiBodies.push(body)
+      geminiBodies.push(Schema.decodeUnknownSync(GeminiImageBody)(body))
       geminiSse(response, geminiSingleChunk([{ text: "seen" }]))
     })
   })
@@ -1336,15 +1352,15 @@ test("Gemini and Responses map inline image parts to their native content blocks
     timeoutMs: 1000,
   })
   assert.deepEqual(await Effect.runPromise(generate(gemini, geminiFixture.app.http, imageInput)), { text: "seen" })
-  assert.deepEqual((geminiBodies.at(-1) as { contents: { parts: unknown[] }[] }).contents[0]?.parts, [
+  assert.deepEqual(geminiBodies.at(-1)?.contents[0]?.parts, [
     { text: "看图" },
     { inlineData: { mimeType: "image/png", data: "YWJj" } },
   ])
 
-  const responsesBodies: { input: { content: unknown[] }[] }[] = []
+  const responsesBodies: Array<typeof ResponsesImageBody.Type> = []
   const responsesFixture = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      responsesBodies.push(body as { input: { content: unknown[] }[] })
+      responsesBodies.push(Schema.decodeUnknownSync(ResponsesImageBody)(body))
       sse(response, [
         {
           type: "response.completed",
@@ -1412,10 +1428,16 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools over SSE and
     )
 
   // 1. DeepSeek Chat Completions over SSE
-  const deepseekBodies: { tools?: unknown }[] = []
+  const WebPayloadBody = Schema.Struct({
+    tools: Schema.optionalKey(Schema.Unknown),
+    input: Schema.optionalKey(Schema.Unknown),
+    toolConfig: Schema.optionalKey(Schema.Unknown),
+    contents: Schema.optionalKey(Schema.Unknown),
+  })
+  const deepseekBodies: Array<typeof WebPayloadBody.Type> = []
   const deepseekFixture = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      deepseekBodies.push(body as { tools?: unknown })
+      deepseekBodies.push(Schema.decodeUnknownSync(WebPayloadBody)(body))
       sse(response, [
         {
           choices: [
@@ -1460,7 +1482,7 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools over SSE and
   assert.equal(deepseekBodies.at(-1)?.tools, undefined)
 
   // 2. OpenAI Responses over SSE (including web_search_call output item and multi-turn continuation)
-  const openaiBodies: { tools?: unknown; input?: unknown }[] = []
+  const openaiBodies: Array<typeof WebPayloadBody.Type> = []
   const firstOutput = [
     { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc-1" },
     { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "open_page", url: "https://example.com" } },
@@ -1468,7 +1490,7 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools over SSE and
   ]
   const openaiFixture = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      openaiBodies.push(body as { tools?: unknown; input?: unknown })
+      openaiBodies.push(Schema.decodeUnknownSync(WebPayloadBody)(body))
       sse(
         response,
         openaiBodies.length === 1
@@ -1544,7 +1566,7 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools over SSE and
   assert.equal(notebookQueryTool.parameters.type, "object")
   assert.equal(wakeUpTool.parameters.type, "object")
   assert.equal("anyOf" in wakeUpTool.parameters, false)
-  const geminiBodies: { tools?: unknown; toolConfig?: unknown; contents?: unknown }[] = []
+  const geminiBodies: Array<typeof WebPayloadBody.Type> = []
   const geminiServerParts = [
     {
       toolCall: { id: "srv-1", toolType: "URL_CONTEXT", args: { urls: ["https://example.com"] } },
@@ -1560,7 +1582,7 @@ test("DeepSeek, OpenAI Responses and Gemini attach native web tools over SSE and
   ]
   const geminiFixture = await fixture(t, (request, response) => {
     void readBody(request).then((body) => {
-      geminiBodies.push(body as { tools?: unknown; toolConfig?: unknown; contents?: unknown })
+      geminiBodies.push(Schema.decodeUnknownSync(WebPayloadBody)(body))
       geminiSse(
         response,
         geminiBodies.length === 1

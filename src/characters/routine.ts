@@ -57,7 +57,8 @@ export const replaceRoutineRange = (routine: CharacterRoutine, update: RoutineAc
       left.start.localeCompare(right.start),
     ),
   )
-  return { entries: [merged[0]!, ...merged.slice(1)] }
+  const first = merged[0] ?? { start: update.start, end: update.end, activity: update.activity }
+  return { entries: [first, ...merged.slice(1)] }
 }
 
 export class CharacterRoutineError extends Schema.TaggedError<CharacterRoutineError>()("CharacterRoutineError", {
