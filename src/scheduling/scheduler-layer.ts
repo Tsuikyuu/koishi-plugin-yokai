@@ -4,12 +4,6 @@ import { nextScheduleTime } from "./time"
 import { Scheduler } from "./scheduler"
 import { ScheduleNotFound, ScheduleStore } from "./store"
 
-const nextCron = (cron: string, timezone: string, now: Date) =>
-  Effect.try({
-    try: () => nextScheduleTime(cron, timezone, now),
-    catch: () => new InvalidSchedule({ reason: "schedule 必须包含有效五段或六段 cron、时区和可达的下次时间" }),
-  })
-
 const nextForCreate = (input: ScheduleInput, now: Date) =>
   Effect.gen(function* () {
     if (input.kind === "at") {
@@ -18,13 +12,13 @@ const nextForCreate = (input: ScheduleInput, now: Date) =>
       }
       return input.at
     }
-    const next = yield* nextCron(input.cron, input.timezone, now)
+    const next = yield* nextScheduleTime(input.cron, input.timezone, now)
     if (next === null) return yield* Effect.fail(new InvalidSchedule({ reason: "cron 没有可达的下次触发时间" }))
     return next
   })
 
 const nextForRun = (task: ScheduleTask, now: Date) =>
-  task.kind === "at" ? Effect.succeed(null) : nextCron(task.cron, task.timezone, now)
+  task.kind === "at" ? Effect.succeed(null) : nextScheduleTime(task.cron, task.timezone, now)
 
 export const SchedulerLive = Layer.effect(
   Scheduler,

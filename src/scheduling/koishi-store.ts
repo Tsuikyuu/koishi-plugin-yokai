@@ -15,35 +15,38 @@ const Row = Schema.Struct({
   state: ScheduleState,
   revision: Schema.Int,
 })
-const decode = Schema.decodeUnknownSync(Row)
-const decodeRows = Schema.decodeUnknownSync(Schema.Array(Row))
+const decodeRow = (data: unknown, operation: ScheduleStoreError["operation"]) =>
+  Schema.decodeUnknownEffect(Row)(data).pipe(Effect.mapError(() => new ScheduleStoreError({ operation })))
+const decodeRows = (data: unknown, operation: ScheduleStoreError["operation"]) =>
+  Schema.decodeUnknownEffect(Schema.Array(Row))(data).pipe(Effect.mapError(() => new ScheduleStoreError({ operation })))
 
 export const scheduleStoreLayer = (database: Context["database"], serialize: Semaphore.Semaphore["withPermit"]) =>
   Layer.succeed(
     ScheduleStore,
     ScheduleStore.of({
       create: Effect.fn("KoishiScheduleStore.create")(
-        (input, nextAt) =>
-          Effect.tryPromise({
-            try: async () =>
-              decode(
-                await database.create("yokai_schedule", {
-                  ...input,
-                  id: crypto.randomUUID(),
-                  nextAt,
-                  state: "enabled",
-                  revision: 0,
-                }),
-              ),
+        function* (input, nextAt) {
+          const created = yield* Effect.tryPromise({
+            try: () =>
+              database.create("yokai_schedule", {
+                ...input,
+                id: crypto.randomUUID(),
+                nextAt,
+                state: "enabled",
+                revision: 0,
+              }),
             catch: () => new ScheduleStoreError({ operation: "create" }),
-          }),
+          })
+          return yield* decodeRow(created, "create")
+        },
         Effect.uninterruptible,
         serialize,
       ),
       update: Effect.fn("KoishiScheduleStore.update")(
-        (id, input, nextAt, state) =>
-          Effect.tryPromise({
+        function* (id, input, nextAt, state) {
+          const outcome = yield* Effect.tryPromise({
             try: async () => {
+              let found = false
               let updated: unknown
               await database.withTransaction(async (transaction) => {
                 const result = await transaction.set("yokai_schedule", { id }, (row) => ({
@@ -52,105 +55,115 @@ export const scheduleStoreLayer = (database: Context["database"], serialize: Sem
                   state,
                   revision: $.add(row.revision, 1),
                 }))
-                if (result.matched === 0) throw new ScheduleNotFound({ scheduleId: id })
+                if (result.matched === 0) return
+                found = true
                 const [row] = await transaction.get("yokai_schedule", { id })
                 updated = row
               })
-              return decode(updated)
+              return { found, updated }
             },
-            catch: (error) =>
-              error instanceof ScheduleNotFound ? error : new ScheduleStoreError({ operation: "update" }),
-          }),
+            catch: () => new ScheduleStoreError({ operation: "update" }),
+          })
+          if (!outcome.found) {
+            return yield* Effect.fail(new ScheduleNotFound({ scheduleId: id }))
+          }
+          return yield* decodeRow(outcome.updated, "update")
+        },
         Effect.uninterruptible,
         serialize,
       ),
       delete: Effect.fn("KoishiScheduleStore.delete")(
-        (id) =>
-          Effect.tryPromise({
-            try: () =>
-              database.withTransaction(async (transaction) => {
+        function* (id) {
+          const matched = yield* Effect.tryPromise({
+            try: async () => {
+              let removed = false
+              await database.withTransaction(async (transaction) => {
                 const result = await transaction.remove("yokai_schedule", { id })
-                if (result.matched === 0) throw new ScheduleNotFound({ scheduleId: id })
+                if (result.matched === 0) return
                 await transaction.set("yokai_schedule_run", { scheduleId: id }, { scheduleId: null })
-              }),
-            catch: (error) =>
-              error instanceof ScheduleNotFound ? error : new ScheduleStoreError({ operation: "delete" }),
-          }),
+                removed = true
+              })
+              return removed
+            },
+            catch: () => new ScheduleStoreError({ operation: "delete" }),
+          })
+          if (!matched) {
+            return yield* Effect.fail(new ScheduleNotFound({ scheduleId: id }))
+          }
+        },
         Effect.uninterruptible,
         serialize,
       ),
       cancel: Effect.fn("KoishiScheduleStore.cancel")(
-        (id) =>
-          Effect.tryPromise({
+        function* (id) {
+          const result = yield* Effect.tryPromise({
             try: () =>
-              database.withTransaction(async (transaction) => {
-                const result = await transaction.set("yokai_schedule", { id }, (row) => ({
-                  nextAt: null,
-                  state: "paused",
-                  revision: $.add(row.revision, 1),
-                }))
-                if (result.matched === 0) throw new ScheduleNotFound({ scheduleId: id })
-              }),
-            catch: (error) =>
-              error instanceof ScheduleNotFound ? error : new ScheduleStoreError({ operation: "cancel" }),
-          }),
+              database.set("yokai_schedule", { id }, (row) => ({
+                nextAt: null,
+                state: "paused",
+                revision: $.add(row.revision, 1),
+              })),
+            catch: () => new ScheduleStoreError({ operation: "cancel" }),
+          })
+          if (result.matched === 0) {
+            return yield* Effect.fail(new ScheduleNotFound({ scheduleId: id }))
+          }
+        },
         Effect.uninterruptible,
         serialize,
       ),
       get: Effect.fn("KoishiScheduleStore.get")(
-        (id) =>
-          Effect.tryPromise({
-            try: async () => {
-              const [row] = await database.get("yokai_schedule", { id })
-              return row === undefined ? undefined : decode(row)
-            },
+        function* (id) {
+          const [row] = yield* Effect.tryPromise({
+            try: () => database.get("yokai_schedule", { id }),
             catch: () => new ScheduleStoreError({ operation: "get" }),
-          }),
+          })
+          return row === undefined ? undefined : yield* decodeRow(row, "get")
+        },
         Effect.uninterruptible,
         serialize,
       ),
       query: Effect.fn("KoishiScheduleStore.query")(
-        (query) =>
-          Effect.tryPromise({
-            try: async () => {
-              const rows = decodeRows(
-                await database.get(
-                  "yokai_schedule",
-                  {
-                    payload: query.payload,
-                    ...(query.id === undefined ? {} : { id: query.id }),
-                  },
-                  { sort: { id: "asc" } },
-                ),
-              )
-              const matching = rows.filter((row) =>
-                JSON.stringify(row.payload)
-                  .toLowerCase()
-                  .includes((query.keyword ?? "").toLowerCase()),
-              )
-              return {
-                tasks: matching.slice(query.offset, query.offset + query.limit),
-                hasMore: matching.length > query.offset + query.limit,
-              }
-            },
+        function* (query) {
+          const rawRows = yield* Effect.tryPromise({
+            try: () =>
+              database.get(
+                "yokai_schedule",
+                {
+                  payload: query.payload,
+                  ...(query.id === undefined ? {} : { id: query.id }),
+                },
+                { sort: { id: "asc" } },
+              ),
             catch: () => new ScheduleStoreError({ operation: "query" }),
-          }),
+          })
+          const rows = yield* decodeRows(rawRows, "query")
+          const matching = rows.filter((row) =>
+            JSON.stringify(row.payload)
+              .toLowerCase()
+              .includes((query.keyword ?? "").toLowerCase()),
+          )
+          return {
+            tasks: matching.slice(query.offset, query.offset + query.limit),
+            hasMore: matching.length > query.offset + query.limit,
+          }
+        },
         Effect.uninterruptible,
         serialize,
       ),
       listDue: Effect.fn("KoishiScheduleStore.listDue")(
-        (now) =>
-          Effect.tryPromise({
-            try: async () =>
-              decodeRows(
-                await database.get(
-                  "yokai_schedule",
-                  { nextAt: { $lte: now, $exists: true } },
-                  { sort: { nextAt: "asc", id: "asc" } },
-                ),
+        function* (now) {
+          const rawRows = yield* Effect.tryPromise({
+            try: () =>
+              database.get(
+                "yokai_schedule",
+                { nextAt: { $lte: now, $exists: true } },
+                { sort: { nextAt: "asc", id: "asc" } },
               ),
             catch: () => new ScheduleStoreError({ operation: "listDue" }),
-          }),
+          })
+          return yield* decodeRows(rawRows, "listDue")
+        },
         Effect.uninterruptible,
         serialize,
       ),

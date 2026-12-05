@@ -21,17 +21,14 @@ const describe = (task: ScheduleTask) =>
     Effect.mapError(() => new InvalidReply({ reason: "唤醒任务数据无效" })),
   )
 
-const parseAt = (value: string) =>
-  Effect.try({
-    try: () => {
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value))
-        throw new Error("timezone required")
-      const at = new Date(value)
-      if (Number.isNaN(at.getTime())) throw new Error("invalid date")
-      return at
-    },
-    catch: () => new InvalidReply({ reason: "at 必须是带时区的 ISO 8601 时间" }),
-  })
+const parseAt = (value: string): Effect.Effect<Date, InvalidReply> => {
+  const invalidAt = () => new InvalidReply({ reason: "at 必须是带时区的 ISO 8601 时间" })
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    return Effect.fail(invalidAt())
+  }
+  const at = new Date(value)
+  return Number.isNaN(at.getTime()) ? Effect.fail(invalidAt()) : Effect.succeed(at)
+}
 
 const target = ({ platform, channelId }: ChannelKey) => ({ platform, channelId })
 

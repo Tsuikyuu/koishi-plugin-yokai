@@ -17,60 +17,89 @@ const Relation = Schema.Struct({
   targetId: NoteId,
   kind: Schema.Literals(["supplements", "corrects"]),
 })
-const decodeRow = Schema.decodeUnknownSync(Row)
-const decodeRelations = Schema.decodeUnknownSync(Schema.Array(Relation))
+const decodeRow = Schema.decodeUnknownEffect(Row)
+const decodeRelations = Schema.decodeUnknownEffect(Schema.Array(Relation))
 const literalPattern = (text: string) => new RegExp(text.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
 
-const hydrate = async (database: Context["database"], data: NoteRecord): Promise<Note> => {
-  const row = decodeRow(data)
-  const links = decodeRelations(
-    await database.get("yokai_note_relation", {
-      channelId: row.channelId,
-      $or: [{ sourceId: row.id }, { targetId: row.id }],
-    }),
-  )
-  const relations = await Promise.all(
-    links.map(async (link) => {
-      const direction = link.sourceId === row.id ? "outgoing" : "incoming"
-      const noteId = direction === "outgoing" ? link.targetId : link.sourceId
-      const [target] = await database.get("yokai_note", { id: noteId, channelId: row.channelId })
-      const note = decodeRow(target)
-      return { kind: link.kind, direction, note: { id: note.id, text: note.text, createdAt: note.createdAt } } as const
-    }),
-  )
-  return {
-    ...row,
-    relations: relations.sort(
-      (a, b) => a.note.createdAt.getTime() - b.note.createdAt.getTime() || a.note.id.localeCompare(b.note.id),
-    ),
-  }
-}
+const hydrate = (
+  database: Context["database"],
+  data: NoteRecord,
+  operation: NotebookStoreError["operation"],
+): Effect.Effect<Note, NotebookStoreError> =>
+  Effect.gen(function* () {
+    const storeError = () => new NotebookStoreError({ operation })
+    const row = yield* decodeRow(data).pipe(Effect.mapError(storeError))
+    const rawLinks = yield* Effect.tryPromise({
+      try: () =>
+        database.get("yokai_note_relation", {
+          channelId: row.channelId,
+          $or: [{ sourceId: row.id }, { targetId: row.id }],
+        }),
+      catch: storeError,
+    })
+    const links = yield* decodeRelations(rawLinks).pipe(Effect.mapError(storeError))
+    const relations = yield* Effect.forEach(links, (link) =>
+      Effect.gen(function* () {
+        const direction = link.sourceId === row.id ? ("outgoing" as const) : ("incoming" as const)
+        const noteId = direction === "outgoing" ? link.targetId : link.sourceId
+        const [target] = yield* Effect.tryPromise({
+          try: () => database.get("yokai_note", { id: noteId, channelId: row.channelId }),
+          catch: storeError,
+        })
+        const note = yield* decodeRow(target).pipe(Effect.mapError(storeError))
+        return { kind: link.kind, direction, note: { id: note.id, text: note.text, createdAt: note.createdAt } } as const
+      }),
+    )
+    return {
+      ...row,
+      relations: [...relations].sort(
+        (a, b) => a.note.createdAt.getTime() - b.note.createdAt.getTime() || a.note.id.localeCompare(b.note.id),
+      ),
+    }
+  })
 
 export const notebookStoreLayer = (database: Context["database"], serialize: Semaphore.Semaphore["withPermit"]) => {
-  const get = async (channelId: ChannelId, noteId: NoteId) => {
-    const [row] = await database.get("yokai_note", { id: noteId, channelId })
-    if (row === undefined) throw new NoteNotFound({ channelId, noteId })
-    return hydrate(database, row)
-  }
+  const get = (
+    channelId: ChannelId,
+    noteId: NoteId,
+    operation: NotebookStoreError["operation"],
+  ): Effect.Effect<Note, NoteNotFound | NotebookStoreError> =>
+    Effect.gen(function* () {
+      const [row] = yield* Effect.tryPromise({
+        try: () => database.get("yokai_note", { id: noteId, channelId }),
+        catch: () => new NotebookStoreError({ operation }),
+      })
+      if (row === undefined) {
+        return yield* Effect.fail(new NoteNotFound({ channelId, noteId }))
+      }
+      return yield* hydrate(database, row, operation)
+    })
+
   return Layer.succeed(
     NotebookStore,
     NotebookStore.of({
       get: Effect.fn("KoishiNotebookStore.get")(
-        (channelId, noteId) =>
-          Effect.tryPromise({
-            try: () => get(channelId, noteId),
-            catch: (error) => (error instanceof NoteNotFound ? error : new NotebookStoreError({ operation: "get" })),
-          }),
+        (channelId, noteId) => get(channelId, noteId, "get"),
         Effect.uninterruptible,
         serialize,
       ),
       add: Effect.fn("KoishiNotebookStore.add")(
-        (channelId, text, links = []) =>
-          Effect.tryPromise({
+        function* (channelId, text, links = []) {
+          const id = yield* Schema.decodeUnknownEffect(NoteId)(crypto.randomUUID()).pipe(
+            Effect.mapError(() => new NotebookStoreError({ operation: "add" })),
+          )
+          const now = new Date()
+          const missingNoteId = yield* Effect.tryPromise({
             try: async () => {
-              const id = Schema.decodeUnknownSync(NoteId)(crypto.randomUUID())
-              const now = new Date()
+              let missing: NoteId | undefined
               await database.withTransaction(async (transaction) => {
+                for (const link of links) {
+                  const [target] = await transaction.get("yokai_note", { id: link.noteId, channelId })
+                  if (!target) {
+                    missing = link.noteId
+                    return
+                  }
+                }
                 await transaction.create("yokai_note", {
                   id,
                   channelId,
@@ -80,8 +109,6 @@ export const notebookStoreLayer = (database: Context["database"], serialize: Sem
                   updatedAt: now,
                 })
                 for (const link of links) {
-                  const [target] = await transaction.get("yokai_note", { id: link.noteId, channelId })
-                  if (!target) throw new NoteNotFound({ channelId, noteId: link.noteId })
                   await transaction.create("yokai_note_relation", {
                     channelId,
                     sourceId: id,
@@ -90,18 +117,23 @@ export const notebookStoreLayer = (database: Context["database"], serialize: Sem
                   })
                 }
               })
-              return get(channelId, id)
+              return missing
             },
-            catch: (error) => (error instanceof NoteNotFound ? error : new NotebookStoreError({ operation: "add" })),
-          }),
+            catch: () => new NotebookStoreError({ operation: "add" }),
+          })
+          if (missingNoteId !== undefined) {
+            return yield* Effect.fail(new NoteNotFound({ channelId, noteId: missingNoteId }))
+          }
+          return yield* get(channelId, id, "add")
+        },
         Effect.uninterruptible,
         serialize,
       ),
       query: Effect.fn("KoishiNotebookStore.query")(
-        (channelId, query) =>
-          Effect.tryPromise({
-            try: async () => {
-              const rows = await database.get(
+        function* (channelId, query) {
+          const rows = yield* Effect.tryPromise({
+            try: () =>
+              database.get(
                 "yokai_note",
                 {
                   channelId,
@@ -109,14 +141,15 @@ export const notebookStoreLayer = (database: Context["database"], serialize: Sem
                   ...(query.keyword ? { searchText: { $regex: literalPattern(query.keyword) } } : {}),
                 },
                 { sort: { createdAt: "desc", id: "desc" }, offset: query.offset, limit: query.limit + 1 },
-              )
-              return {
-                notes: await Promise.all(rows.slice(0, query.limit).map((row) => hydrate(database, row))),
-                hasMore: rows.length > query.limit,
-              }
-            },
+              ),
             catch: () => new NotebookStoreError({ operation: "query" }),
-          }),
+          })
+          const notes = yield* Effect.forEach(rows.slice(0, query.limit), (row) => hydrate(database, row, "query"))
+          return {
+            notes,
+            hasMore: rows.length > query.limit,
+          }
+        },
         Effect.uninterruptible,
         serialize,
       ),

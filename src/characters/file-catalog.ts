@@ -14,21 +14,26 @@ const isInside = (root: string, path: string) => {
 
 // 供启动流程验证所有注册路径；预设内容仅在首次选择时读取。
 export const resolvePresetPath = (directory: string, filename: string, characterId: CharacterId) =>
-  Effect.tryPromise({
-    try: async () => {
-      const root = resolve(directory)
-      const path = resolve(root, filename)
-      if (isAbsolute(filename) || !isInside(root, path)) throw new Error("path")
-      const [realRoot, realPath] = await Promise.all([realpath(root), realpath(path)])
-      if (!isInside(realRoot, realPath)) throw new Error("path")
-      return realPath
-    },
-    catch: () =>
+  Effect.gen(function* () {
+    const invalidPath = () =>
       new CharacterLoadError({
         characterId,
         path: directory,
         reason: "预设必须是角色目录内可访问的相对文件路径（包括符号链接解析后）",
-      }),
+      })
+    const root = resolve(directory)
+    const path = resolve(root, filename)
+    if (isAbsolute(filename) || !isInside(root, path)) {
+      return yield* Effect.fail(invalidPath())
+    }
+    const [realRoot, realPath] = yield* Effect.tryPromise({
+      try: () => Promise.all([realpath(root), realpath(path)]),
+      catch: invalidPath,
+    })
+    if (!isInside(realRoot, realPath)) {
+      return yield* Effect.fail(invalidPath())
+    }
+    return realPath
   })
 
 const loadPreset = (directory: string, filename: string, characterId: CharacterId) =>

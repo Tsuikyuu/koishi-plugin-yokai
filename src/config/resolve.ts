@@ -56,8 +56,11 @@ export const resolveConfig = Effect.fn("Yokai.resolveConfig")(function* (raw: Co
   if (part === ".." || part.startsWith(`..${sep}`) || isAbsolute(part)) {
     return yield* Effect.fail(fail("characters.directory", "角色目录必须位于 Koishi 的 data/yokai 内"))
   }
-  const entries = Object.entries(config.characters.presets).map(
-    ([id, file]) => [Schema.decodeSync(CharacterId)(id), file] as const,
+  const entries = yield* Effect.forEach(Object.entries(config.characters.presets), ([id, file]) =>
+    Schema.decodeUnknownEffect(CharacterId)(id).pipe(
+      Effect.map((decodedId) => [decodedId, file] as const),
+      Effect.mapError(() => fail("characters.presets", "角色 ID 不符合契约")),
+    ),
   )
   if (!entries.some(([id]) => id === config.roleplay.character)) {
     return yield* Effect.fail(fail("roleplay.character", "未找到默认角色预设"))
