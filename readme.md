@@ -43,7 +43,7 @@ Koishi AI 角色扮演插件。
 
 ### 模型供应商可选参数
 
-每个供应商均支持 `apiKey`、`baseUrl`（留空使用官方默认地址）和 `timeoutMs`（默认 `60000` 毫秒）。未选用的供应商可留空。
+每个供应商均支持 `apiKey`、`baseUrl`（留空使用官方默认地址）和 `timeoutMs`（默认 `60000` 毫秒，作为流式响应的首包及块间最大空闲超时）。未选用的供应商可留空。
 
 - **DeepSeek（`models.deepseek`）**
   - `reasoningEffort`：`none`（关闭思考）或 `low / high / max`
