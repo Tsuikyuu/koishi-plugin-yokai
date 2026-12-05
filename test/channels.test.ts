@@ -596,3 +596,124 @@ test("incoming Milky light-app, OneBot json/share/xml cards and links are record
     await f.close()
   }
 })
+
+test("disconnecting during an in-flight history fetch does not skip backfill after reconnect", async () => {
+  const f = await fixture()
+  try {
+    await f.app.database.createChannel("test-platform", "room", {
+      assignee: "bot",
+      guildId: "guild",
+      yokaiPreset: "default",
+    })
+    let enteredFirstFetch: (() => void) | undefined
+    const firstEntered = new Promise<void>((resolve) => {
+      enteredFirstFetch = resolve
+    })
+    let failFirstFetch: ((reason: Error) => void) | undefined
+    const firstGate = new Promise<never>((_resolve, reject) => {
+      failFirstFetch = reject
+    })
+    let calls = 0
+    f.bot.getMessageList = async () => {
+      calls++
+      if (calls === 1) {
+        enteredFirstFetch?.()
+        return firstGate
+      }
+      return {
+        data: [{ id: "m-reconnected", content: "重连补齐消息", timestamp: 2000, user: { id: "alice", name: "Alice" } }],
+      }
+    }
+
+    const firstSync = Effect.runPromise(f.history.syncBot(f.bot))
+    await firstEntered
+    f.bot.offline()
+    await Effect.runPromise(f.history.invalidateBot(f.bot))
+    f.bot.online()
+    failFirstFetch?.(new Error("socket closed"))
+    await firstSync
+
+    await Effect.runPromise(f.history.syncBot(f.bot))
+    assert.equal(calls, 2)
+    const rows = await f.app.database.get("yokai_history", {}, { sort: { id: "asc" } })
+    assert.deepEqual(
+      rows.map((row) => row.messageId),
+      ["m-reconnected"],
+    )
+  } finally {
+    await f.close()
+  }
+})
+
+test("native send validates channel key, bot online state, and aborts hung sends on context disposal", async () => {
+  const f = await fixture()
+  try {
+    const session = f.incoming("m1")
+    const received = await Effect.runPromise(f.history.recordIncoming(session))
+    assert.ok(received)
+
+    // 频道标识与会话不一致时拒绝发送
+    const wrongKey: ChannelKey = { platform: received.key.platform, channelId: "other-room" }
+    const wrongKeyExit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* (yield* ChannelPlatform).send(wrongKey, action)
+      }).pipe(Effect.provide(f.history.channelPlatform(session))),
+    )
+    assert.equal(Exit.isFailure(wrongKeyExit), true)
+
+    // 机器人离线时发送前直接失败，不调用底层 sendMessage
+    let sendCalls = 0
+    f.bot.sendMessage = async () => {
+      sendCalls++
+      return ["unexpected"]
+    }
+    f.bot.offline()
+    const offlineExit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* (yield* ChannelPlatform).send(received.key, action)
+      }).pipe(Effect.provide(f.history.channelPlatform(session))),
+    )
+    assert.equal(Exit.isFailure(offlineExit), true)
+    assert.equal(sendCalls, 0)
+
+    // 插件上下文卸载时立即释放挂起的底层 sendMessage，不永久阻塞
+    f.bot.online()
+    let subContext: Context | undefined
+    const subFork = f.app.plugin((ctx) => {
+      subContext = ctx
+    })
+    await f.app.lifecycle.flush()
+    const activeSubContext = subContext
+    assert.ok(activeSubContext)
+    const subHistory = await Effect.runPromise(
+      Effect.gen(function* () {
+        const lock = yield* Semaphore.make(1)
+        return yield* createKoishiHistory(
+          activeSubContext,
+          lock.withPermit,
+          { ingest: () => Effect.succeed(undefined), read: () => Effect.succeed(undefined) },
+        )
+      }),
+    )
+    let notifyHung: (() => void) | undefined
+    const hungStarted = new Promise<void>((resolve) => {
+      notifyHung = resolve
+    })
+    f.bot.sendMessage = () => {
+      notifyHung?.()
+      return new Promise<string[]>(() => {})
+    }
+    const hungSend = Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* (yield* ChannelPlatform).send(received.key, action)
+      }).pipe(Effect.provide(subHistory.channelPlatform(session))),
+    )
+    await hungStarted
+    subFork.dispose()
+    await f.app.lifecycle.flush()
+    const disposedExit = await hungSend
+    assert.equal(Exit.isFailure(disposedExit), true)
+  } finally {
+    await f.close()
+  }
+})

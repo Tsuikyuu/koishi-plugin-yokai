@@ -1366,3 +1366,63 @@ test(
     await f.ctx.lifecycle.flush()
   },
 )
+
+test(
+  "middleware intercepts consumed roleplay messages while passing unconsumed chatter to next(), and serializes concurrent private channel creation",
+  { timeout: 20000 },
+  async (t) => {
+    const f = await fixture(t)
+    const fork = f.ctx.plugin(yokai, {
+      ...f.config,
+      roleplay: { ...f.config.roleplay, routineEnabled: false, debounceMs: 0 },
+    })
+    assert.ok(fork)
+    await f.ctx.lifecycle.flush()
+    assert.ifError(fork.error)
+
+    const disposeDownstream = f.ctx.middleware(async (session, next) => {
+      if (session.content?.includes("downstream")) {
+        return "downstream-passthrough"
+      }
+      return next()
+    })
+    t.after(() => disposeDownstream())
+
+    // 未命中角色触发的普通群消息：写入历史后放行给 next()，由 Koishi 正常发送下游返回值
+    await f.receive("ordinary downstream", "room")
+    assert.deepEqual(f.sent, ["downstream-passthrough"])
+    assert.equal((await f.ctx.database.get("yokai_history", { messageId: "ordinary downstream" })).length, 1)
+
+    // 命中角色触发的消息（包含别名 first）：由 Yokai 接管消费，不再调用下游 next()
+    await f.receive("first downstream", "room")
+    assert.deepEqual(f.sent, ["downstream-passthrough", "reply model-a"])
+
+    // 同一新建私聊频道并发到达两条消息时，串行建档且不发生主键冲突
+    const sendDirect = (id: string) => {
+      const session = f.bot.session({
+        type: "message",
+        timestamp: Date.now(),
+        user: { id: "human", name: "Human" },
+        channel: { id: "private:concurrent", type: Universal.Channel.Type.DIRECT },
+        message: { id, content: `私聊 ${id}` },
+      })
+      session.content = `私聊 ${id}`
+      return f.ctx.parallel(session, "message", session)
+    }
+    await Promise.all([sendDirect("dm-1"), sendDirect("dm-2")])
+    const directChannel = await f.ctx.database.getChannel("lifecycle-test", "private:concurrent", [
+      "assignee",
+      "yokaiPreset",
+    ])
+    assert.equal(directChannel?.assignee, "bot")
+    assert.equal(directChannel?.yokaiPreset, "default")
+    const directHistory = await f.ctx.database.get("yokai_history", {
+      channelId: "private:concurrent",
+      direction: "incoming",
+    })
+    assert.equal(directHistory.length, 2)
+
+    fork.dispose()
+    await f.ctx.lifecycle.flush()
+  },
+)

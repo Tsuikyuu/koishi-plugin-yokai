@@ -1,6 +1,7 @@
 import { join } from "node:path"
 import {
   Cause,
+  DateTime,
   Effect,
   Exit,
   Fiber,
@@ -170,7 +171,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
                 }),
               )
               if (committed && !batch.context.isDirect) {
-                yield* ambientService.onExplicitTurn(batch.key, Date.now())
+                yield* ambientService.onExplicitTurn(batch.key, (yield* DateTime.nowAsDate).getTime())
               }
               yield* Effect.logDebug(
                 `回合完成（合并消息 ${batch.messages.length} 条，执行动作 ${result.actionsExecuted} 个）`,
@@ -207,7 +208,8 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
                 roleplay.ambient(trigger, { tryEnterCommit: trackedCommit }),
               )
               if (committed) {
-                const probeResult = yield* ambientService.onProbeCompleted(trigger.channel, result.spoke, Date.now())
+                const nowMs = (yield* DateTime.nowAsDate).getTime()
+                const probeResult = yield* ambientService.onProbeCompleted(trigger.channel, result.spoke, nowMs)
                 yield* Effect.logDebug(
                   `回合完成（是否发言=${result.spoke}，执行动作=${result.actionsExecuted}个，连续静默=${probeResult.silentStreak}次，冷却=${probeResult.cooldownSeconds}s）`,
                 )
@@ -240,20 +242,23 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
         (effect) => Effect.sync(() => run(effect)),
       )
 
-      // 由 Koishi 中间件调用：入站消息立即落库，再交由单频道协调器防抖合并或累积潜水探头热度。
+      // 由 Koishi 中间件调用：入站消息立即落库；命中角色回合时消费并终止中间件链，仅旁观入库时返回 false 放行给后续中间件。
       const receive = Effect.fn("Yokai.receive")(function* (session: Session) {
         const key = keyOf(session)
-        if (!key) return yield* Effect.logDebug("会话缺少平台或频道标识，忽略")
-        // Koishi 只为群聊建档；私聊按同一规则（autoAssign）补建频道记录。
+        if (!key) {
+          yield* Effect.logDebug("会话缺少平台或频道标识，忽略")
+          return false
+        }
+        // Koishi 只为群聊建档；私聊按同一规则（autoAssign）补建频道记录，统一经由数据库串行门控。
         if (session.isDirect) {
           yield* Effect.tryPromise({
             try: () => session.getChannel(key.channelId, ["assignee"]),
             catch: () => new ChannelStoreError({ operation: "attach" }),
-          })
+          }).pipe(Effect.uninterruptible, databaseGate.withPermit)
         }
         const received = yield* history.recordIncoming(session)
-        if (!received) return
-        const now = Date.now()
+        if (!received) return false
+        const now = (yield* DateTime.nowAsDate).getTime()
         const reason = yield* triggerService.observeAndMatch(key, received.incoming, now)
         const existing = received.direct ? undefined : yield* channels.find(key)
         let triggerRule: string | undefined =
@@ -288,7 +293,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
             ...(reason === undefined ? {} : { reason }),
             now,
           })
-          return
+          return true
         }
         const merged = yield* coordinator.submitMessage({
           key,
@@ -313,12 +318,14 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
           }
           if (observation.status === "triggered") {
             yield* coordinator.submitAmbient(observation.trigger)
+            return true
           }
-          return
+          return merged
         }
         if (!merged) {
           yield* Effect.logDebug(`${inboundHead} -> 未触发`)
         }
+        return merged
       })
 
       const dispatch = Effect.fn("Yokai.dispatch")(function* (task: ScheduleTask) {
@@ -336,7 +343,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
         for (const { exit } of results) if (Exit.isFailure(exit)) yield* report(exit.cause)
       })
       const proactiveTick = Effect.gen(function* () {
-        const pending = yield* triggerService.due(Date.now())
+        const pending = yield* triggerService.due((yield* DateTime.nowAsDate).getTime())
         yield* Effect.forEach(
           pending,
           (trigger) =>
@@ -354,21 +361,24 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
       // 监听与时钟归当前 ctx；额外 finalizer 也覆盖初始化失败时的回收。
       yield* Effect.acquireRelease(
         Effect.sync(() =>
-          // 指令中间件先于本插件注册，匹配到指令的消息不会进入角色扮演；后续中间件不等待模型回合。
+          // 指令中间件先于本插件注册；被本插件接管回复的消息直接终止中间件链，仅旁观入库的普通消息放行给后续中间件。
           ctx.middleware(async (session, next) => {
-            const turn = Effect.runPromise(
+            const exit = await Effect.runPromise(
               Fiber.await(
                 run(
                   receive(session).pipe(
-                    Effect.catchCause(report),
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.as(report(cause), false),
+                    ),
                     Effect.annotateLogs({ channel: session.cid }),
                   ),
                 ),
               ),
             )
-            const result = await next()
-            await turn
-            return result
+            if (Exit.isSuccess(exit) && !exit.value) {
+              return next()
+            }
+            return undefined
           }),
         ),
         (dispose) => Effect.sync(dispose),
@@ -393,10 +403,11 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
         ),
         (dispose) => Effect.sync(dispose),
       )
-      for (const bot of ctx.bots) {
-        if (bot.status === Universal.Status.ONLINE) {
-          yield* Effect.sync(() => run(history.syncBot(bot).pipe(Effect.catchCause(report))))
-        }
+      const onlineBots = yield* Effect.sync(() =>
+        ctx.bots.filter((bot) => bot.status === Universal.Status.ONLINE),
+      )
+      for (const bot of onlineBots) {
+        yield* Effect.sync(() => run(history.syncBot(bot).pipe(Effect.catchCause(report))))
       }
       yield* Effect.acquireRelease(
         Effect.sync(() =>

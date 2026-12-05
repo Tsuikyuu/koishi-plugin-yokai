@@ -1,4 +1,4 @@
-import { Effect, Layer, Ref, Result, Schema, Semaphore } from "effect"
+import { DateTime, Effect, Layer, Ref, Result, Schema, Semaphore } from "effect"
 import { h, Universal, type Context, type Session } from "koishi"
 import { Message, Participant, ParticipantId, messageText, type MessagePart } from "./message"
 import { cleanHttpUrl, parseShareElement } from "./share-card"
@@ -12,9 +12,19 @@ import type {} from "./table"
 
 type BotInstance = Context["bots"][number]
 
+const PlatformHistoryTimeoutMs = 15_000
+const PlatformSendTimeoutMs = 30_000
+
 interface ChannelSyncEntry {
   readonly lock: Semaphore.Semaphore
-  readonly syncedSid: string | undefined
+  readonly syncedToken: string | undefined
+}
+
+interface OnlineBotSnapshot {
+  readonly sid: string
+  readonly platform: string
+  readonly selfId: string
+  readonly userName: string | undefined
 }
 
 interface SyncHints {
@@ -247,6 +257,21 @@ const selectMissingMessages = (
   return deduplicated
 }
 
+const sameChannel = (left: ChannelKey, right: ChannelKey): boolean =>
+  left.platform === right.platform && left.channelId === right.channelId
+
+const readOnlineBot = (bot: BotInstance): Effect.Effect<OnlineBotSnapshot | undefined> =>
+  Effect.sync(() =>
+    bot.status === Universal.Status.ONLINE && bot.sid && bot.platform && bot.selfId
+      ? {
+          sid: bot.sid,
+          platform: bot.platform,
+          selfId: bot.selfId,
+          userName: bot.user?.name,
+        }
+      : undefined,
+  )
+
 const fetchRecentMessages = (bot: BotInstance, channelId: string) => {
   const method: unknown = Reflect.get(bot, "getMessageList")
   if (typeof method !== "function") return undefined
@@ -260,59 +285,146 @@ export const createKoishiHistory = (
 ): Effect.Effect<KoishiHistory> =>
   Effect.gen(function* () {
     const syncStates = yield* Ref.make<ReadonlyMap<ChannelId, ChannelSyncEntry>>(new Map())
+    const botEpochs = yield* Ref.make<ReadonlyMap<string, number>>(new Map())
     const pendingRealtime = yield* Ref.make<ReadonlySet<string>>(new Set())
+    let contextDisposed = false
+    yield* Effect.sync(() => {
+      ctx.on("dispose", () => {
+        contextDisposed = true
+      })
+    })
 
-    const markSynced = (channelId: ChannelId, entry: ChannelSyncEntry, sid: string) =>
-      Ref.update(syncStates, (all) => new Map(all).set(channelId, { lock: entry.lock, syncedSid: sid }))
+    const runPlatformPromise = <A, E>(options: {
+      readonly run: () => Promise<A>
+      readonly timeoutMs: number
+      readonly mapError: (error: unknown) => E
+    }): Effect.Effect<A, E> =>
+      Effect.tryPromise({
+        try: (signal) =>
+          new Promise<A>((resolve, reject) => {
+            if (contextDisposed) {
+              reject({ code: "ECANCELED" })
+              return
+            }
+            if (signal.aborted) {
+              reject({ code: "ABORT_ERR" })
+              return
+            }
+            let settled = false
+            const timer = setTimeout(() => {
+              finish(() => reject({ code: "ETIMEDOUT" }))
+            }, options.timeoutMs)
+            const disposeHook = ctx.on("dispose", () => {
+              contextDisposed = true
+              finish(() => reject({ code: "ECANCELED" }))
+            })
+            const onAbort = () => {
+              finish(() => reject({ code: "ABORT_ERR" }))
+            }
+            const finish = (done: () => void) => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              disposeHook()
+              signal.removeEventListener("abort", onAbort)
+              done()
+            }
+            signal.addEventListener("abort", onAbort, { once: true })
+            try {
+              options.run().then(
+                (value) => finish(() => resolve(value)),
+                (error: unknown) => finish(() => reject(error)),
+              )
+            } catch (error) {
+              finish(() => reject(error))
+            }
+          }),
+        catch: options.mapError,
+      })
+
+    const createFilteredSession = (
+      bot: BotInstance,
+      buildEvent: (nowMs: number) => Partial<Universal.Event>,
+    ): Effect.Effect<Session | undefined> =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.nowAsDate
+        return yield* Effect.sync(() => {
+          const session = bot.session(buildEvent(now.getTime()))
+          return ctx.filter(session) ? session : undefined
+        })
+      })
+
+    const commitSynced = (
+      bot: BotInstance,
+      channelId: ChannelId,
+      entry: ChannelSyncEntry,
+      sid: string,
+      expectedEpoch: number,
+    ) =>
+      Effect.gen(function* () {
+        const stillOnline = yield* readOnlineBot(bot)
+        const latestEpoch = (yield* Ref.get(botEpochs)).get(sid) ?? 0
+        if (!stillOnline || stillOnline.sid !== sid || latestEpoch !== expectedEpoch) return
+        yield* Ref.update(syncStates, (all) =>
+          new Map(all).set(channelId, { lock: entry.lock, syncedToken: `${sid}#${expectedEpoch}` }),
+        )
+      })
 
     const ensureSynced = Effect.fn("KoishiHistory.ensureSynced")(function* (
       bot: BotInstance,
       key: ChannelKey,
       hints?: SyncHints,
     ) {
-      if (bot.status !== Universal.Status.ONLINE || !bot.sid) return
+      const initialBot = yield* readOnlineBot(bot)
+      if (!initialBot) return
+      const epoch = (yield* Ref.get(botEpochs)).get(initialBot.sid) ?? 0
+      const token = `${initialBot.sid}#${epoch}`
       const id = channelIdOf(key)
       const entry = yield* Ref.modify(
         syncStates,
         (all): readonly [ChannelSyncEntry, ReadonlyMap<ChannelId, ChannelSyncEntry>] => {
           const existing = all.get(id)
           if (existing !== undefined) return [existing, all]
-          const created: ChannelSyncEntry = { lock: Semaphore.makeUnsafe(1), syncedSid: undefined }
+          const created: ChannelSyncEntry = { lock: Semaphore.makeUnsafe(1), syncedToken: undefined }
           return [created, new Map(all).set(id, created)]
         },
       )
-      if (entry.syncedSid === bot.sid) return
+      if (entry.syncedToken === token) return
 
       yield* entry.lock.withPermits(1)(
         Effect.gen(function* () {
+          const activeBot = yield* readOnlineBot(bot)
+          const currentEpoch = (yield* Ref.get(botEpochs)).get(initialBot.sid) ?? 0
+          if (!activeBot || activeBot.sid !== initialBot.sid || currentEpoch !== epoch) return
           const latestState = (yield* Ref.get(syncStates)).get(id) ?? entry
-          if (latestState.syncedSid === bot.sid || bot.status !== Universal.Status.ONLINE) return
-          const loadList = fetchRecentMessages(bot, key.channelId)
+          if (latestState.syncedToken === token) return
+          const loadList = yield* Effect.sync(() => fetchRecentMessages(bot, key.channelId))
           if (loadList === undefined) {
-            yield* markSynced(id, latestState, bot.sid)
+            yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
             return
           }
           const fetched = yield* Effect.result(
-            Effect.tryPromise({
-              try: loadList,
-              catch: (error) => describePlatformError(error),
+            runPlatformPromise({
+              run: loadList,
+              timeoutMs: PlatformHistoryTimeoutMs,
+              mapError: (error) => describePlatformError(error),
             }),
           )
           if (Result.isFailure(fetched)) {
             yield* Effect.logWarning(`拉取近期历史消息失败（${fetched.failure}），跳过本次补齐`)
-            yield* markSynced(id, latestState, bot.sid)
+            yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
             return
           }
           const rawItems = fetched.success?.data ?? []
           if (rawItems.length === 0) {
-            yield* markSynced(id, latestState, bot.sid)
+            yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
             return
           }
           const ordered = normalizeChronological(rawItems)
           const realtimeBeforeFetch = yield* Ref.get(pendingRealtime)
           const candidates = truncateBeforeRealtime(ordered, id, hints?.beforeMessageId, realtimeBeforeFetch)
           if (candidates.length === 0) {
-            yield* markSynced(id, latestState, bot.sid)
+            yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
             return
           }
           const candidateIds = candidates.flatMap((item) => {
@@ -364,7 +476,7 @@ export const createKoishiHistory = (
               )
           const missing = selectMissingMessages(candidates, latest, existingIds)
           if (missing.length === 0) {
-            yield* markSynced(id, latestState, bot.sid)
+            yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
             return
           }
 
@@ -391,13 +503,13 @@ export const createKoishiHistory = (
               }),
             )
             if (Result.isFailure(decodedMessage)) continue
-            const fromSelf = bot.selfId !== undefined && bot.selfId !== "" && senderRaw === bot.selfId
+            const fromSelf = senderRaw === activeBot.selfId
             const displayName =
               item.member?.nick ||
               item.member?.name ||
               item.user?.nick ||
               item.user?.name ||
-              (fromSelf ? bot.user?.name : undefined) ||
+              (fromSelf ? activeBot.userName : undefined) ||
               senderRaw
             const decodedParticipant = yield* Effect.result(
               Schema.decodeUnknownEffect(Participant)({
@@ -436,7 +548,7 @@ export const createKoishiHistory = (
           }
 
           if (prepared.length === 0) {
-            yield* markSynced(id, latestState, bot.sid)
+            yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
             return
           }
 
@@ -481,22 +593,26 @@ export const createKoishiHistory = (
           if (inserted > 0) {
             yield* Effect.logDebug(`已从平台补齐近期历史消息 ${inserted} 条`)
           }
-          yield* markSynced(id, latestState, bot.sid)
+          yield* commitSynced(bot, id, latestState, initialBot.sid, epoch)
         }),
       )
     })
 
     const record = Effect.fn("KoishiHistory.record")(
-      (session: Session, message: Message, participant: Participant, direction: HistoryRow["direction"]) =>
-        Effect.tryPromise({
-          try: () => {
-            if (!session.channelId || !session.userId) throw new Error("missing channel identity")
-            return ctx.database.create("yokai_history", {
+      function* (session: Session, message: Message, participant: Participant, direction: HistoryRow["direction"]) {
+        const channelId = session.channelId
+        const userId = session.userId
+        if (!channelId || !userId) {
+          return yield* Effect.fail(new KoishiHistoryError({ operation: "record" }))
+        }
+        yield* Effect.tryPromise({
+          try: () =>
+            ctx.database.create("yokai_history", {
               platform: session.platform,
-              channelId: session.channelId,
+              channelId,
               direct: session.isDirect,
               guildId: session.guildId || null,
-              userId: session.userId,
+              userId,
               referrer: session.event.referrer == null ? null : (JSON.stringify(session.event.referrer) ?? null),
               direction,
               messageId: message.id,
@@ -506,10 +622,12 @@ export const createKoishiHistory = (
               text: messageText(message),
               parts: message.parts,
               quote: message.quote ?? null,
-            })
-          },
+            }),
           catch: () => new KoishiHistoryError({ operation: "record" }),
-        }).pipe(Effect.asVoid, Effect.uninterruptible, serialize),
+        })
+      },
+      Effect.uninterruptible,
+      serialize,
     )
 
     const recordIncoming: KoishiHistory["recordIncoming"] = Effect.fn("KoishiHistory.recordIncoming")(
@@ -601,18 +719,21 @@ export const createKoishiHistory = (
         try: () => ctx.database.getChannel(key.platform, key.channelId, ["assignee", "guildId"]),
         catch: () => new KoishiHistoryError({ operation: "session" }),
       }).pipe(Effect.uninterruptible, serialize)
-      const bot = channel?.assignee ? ctx.bots[`${key.platform}:${channel.assignee}`] : undefined
+      const bot = yield* Effect.sync(() =>
+        channel?.assignee ? ctx.bots[`${key.platform}:${channel.assignee}`] : undefined,
+      )
       if (!bot) return
-      if (bot.status === Universal.Status.ONLINE && bot.selfId) {
+      const onlineBot = yield* readOnlineBot(bot)
+      if (onlineBot) {
         const direct = (channel?.guildId ?? "") === ""
-        const probe = bot.session({
+        const probe = yield* createFilteredSession(bot, (nowMs) => ({
           type: "message",
-          timestamp: Date.now(),
+          timestamp: nowMs,
           channel: { id: key.channelId, type: direct ? Universal.Channel.Type.DIRECT : Universal.Channel.Type.TEXT },
           ...(channel?.guildId ? { guild: { id: channel.guildId } } : {}),
-          user: { id: bot.selfId },
-        })
-        if (ctx.filter(probe)) {
+          user: { id: onlineBot.selfId },
+        }))
+        if (probe !== undefined) {
           yield* ensureSynced(bot, key, {
             direct,
             ...(channel?.guildId ? { guildId: channel.guildId } : {}),
@@ -635,21 +756,20 @@ export const createKoishiHistory = (
         try: (): unknown => (row.referrer === null ? undefined : JSON.parse(row.referrer)),
         catch: () => new KoishiHistoryError({ operation: "session" }),
       })
-      const session = bot.session({
+      return yield* createFilteredSession(bot, (nowMs) => ({
         type: "message",
-        timestamp: Date.now(),
+        timestamp: nowMs,
         channel: { id: row.channelId, type: row.direct ? Universal.Channel.Type.DIRECT : Universal.Channel.Type.TEXT },
         user: { id: row.userId },
         ...(row.guildId ? { guild: { id: row.guildId } } : {}),
         referrer,
-      })
-      return ctx.filter(session) ? session : undefined
+      }))
     })
 
     const syncBot: KoishiHistory["syncBot"] = Effect.fn("KoishiHistory.syncBot")(function* (bot) {
-      const platform = bot.platform
-      const selfId = bot.selfId
-      if (bot.status !== Universal.Status.ONLINE || !platform || !selfId) return
+      const onlineBot = yield* readOnlineBot(bot)
+      if (!onlineBot) return
+      const { platform, selfId } = onlineBot
       const boundChannels = yield* Effect.tryPromise({
         try: () =>
           ctx.database.get(
@@ -662,14 +782,14 @@ export const createKoishiHistory = (
       for (const row of boundChannels) {
         if (!row.id) continue
         const direct = row.guildId === ""
-        const probe = bot.session({
+        const probe = yield* createFilteredSession(bot, (nowMs) => ({
           type: "message",
-          timestamp: Date.now(),
+          timestamp: nowMs,
           channel: { id: row.id, type: direct ? Universal.Channel.Type.DIRECT : Universal.Channel.Type.TEXT },
           ...(row.guildId ? { guild: { id: row.guildId } } : {}),
           user: { id: selfId },
-        })
-        if (!ctx.filter(probe)) continue
+        }))
+        if (probe === undefined) continue
         const key: ChannelKey = { platform, channelId: row.id }
         yield* ensureSynced(bot, key, {
           direct,
@@ -679,29 +799,36 @@ export const createKoishiHistory = (
     })
 
     const invalidateBot: KoishiHistory["invalidateBot"] = (bot) =>
-      bot.sid
-        ? Ref.update(syncStates, (all) => {
-            let changed = false
-            const next = new Map<ChannelId, ChannelSyncEntry>()
-            for (const [id, entry] of all) {
-              if (entry.syncedSid === bot.sid) {
-                changed = true
-                next.set(id, { lock: entry.lock, syncedSid: undefined })
-              } else {
-                next.set(id, entry)
-              }
+      Effect.gen(function* () {
+        const sid = yield* Effect.sync(() => bot.sid)
+        if (!sid) return
+        yield* Ref.update(botEpochs, (all) => new Map(all).set(sid, (all.get(sid) ?? 0) + 1))
+        yield* Ref.update(syncStates, (all) => {
+          let changed = false
+          const next = new Map<ChannelId, ChannelSyncEntry>()
+          for (const [id, entry] of all) {
+            if (entry.syncedToken?.startsWith(`${sid}#`)) {
+              changed = true
+              next.set(id, { lock: entry.lock, syncedToken: undefined })
+            } else {
+              next.set(id, entry)
             }
-            return changed ? next : all
-          })
-        : Effect.void
+          }
+          return changed ? next : all
+        })
+      })
 
     const channelPlatform: KoishiHistory["channelPlatform"] = (session) =>
       Layer.succeed(
         ChannelPlatform,
         ChannelPlatform.of({
           history: Effect.fn("KoishiHistory.history")(function* (key, query) {
+            const sessionKey = keyOf(session)
+            if (!sessionKey || !sameChannel(sessionKey, key)) {
+              return yield* Effect.fail(new ChannelPlatformError({ operation: "history", detail: "会话与目标频道不匹配" }))
+            }
             const where = keyFields(key)
-            const { rows, incomingRows, quotedSenderId } = yield* Effect.tryPromise({
+            const queried = yield* Effect.tryPromise({
               try: async () => {
                 if ("beforeMessageId" in query) {
                   const [incoming] = await ctx.database.get(
@@ -709,7 +836,7 @@ export const createKoishiHistory = (
                     { ...where, messageId: query.beforeMessageId },
                     { limit: 1 },
                   )
-                  if (!incoming) throw new Error("missing incoming message")
+                  if (!incoming) return undefined
                   const rows = await ctx.database.get(
                     "yokai_history",
                     { ...where, id: { $lt: incoming.id } },
@@ -741,16 +868,22 @@ export const createKoishiHistory = (
                   { ...where, time: { $lt: new Date(query.beforeTime) } },
                   { sort: { id: "desc" }, limit: Math.min(query.limit, 50) },
                 )
-                return { rows, incomingRows: [], quotedSenderId: undefined }
+                const emptyIncoming: ReadonlyArray<HistoryRow> = []
+                return { rows, incomingRows: emptyIncoming, quotedSenderId: undefined }
               },
               catch: () => new ChannelPlatformError({ operation: "history" }),
             }).pipe(Effect.uninterruptible, serialize)
+            if (queried === undefined) {
+              return yield* Effect.fail(new ChannelPlatformError({ operation: "history" }))
+            }
+            const { rows, incomingRows, quotedSenderId } = queried
             const messages = yield* Effect.forEach([...rows].reverse(), (row) =>
               messageFromRow(row).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "history" }))),
             )
+            const botName = yield* Effect.sync(() => session.bot.user?.name || session.selfId)
             const bot = yield* Schema.decodeUnknownEffect(Participant)({
               id: session.selfId,
-              name: session.bot.user?.name || session.selfId,
+              name: botName,
             }).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "history" })))
             const participants = yield* Effect.forEach([...rows, ...incomingRows], (row) =>
               Schema.decodeUnknownEffect(Participant)({
@@ -766,19 +899,35 @@ export const createKoishiHistory = (
               ...(quotedSenderId === undefined ? {} : { quotedBot: quotedSenderId === session.selfId }),
             }
           }),
-          // 原生发送无法中途撤销：等待当前发送与历史写入落定后再响应中断，下一动作仍可被取消。
-          send: Effect.fn("KoishiHistory.send")(function* (_key, action) {
-            const ids = yield* Effect.tryPromise({
-              try: () =>
-                session.bot.sendMessage(session.channelId!, encodeAction(action), session.event.referrer, { session }),
-              catch: (error) => new ChannelPlatformError({ operation: "send", detail: describePlatformError(error) }),
+          // 原生发送无法中途撤销：等待当前发送与历史写入落定后再响应回合级中断，插件卸载或超时则立即中止释放。
+          send: Effect.fn("KoishiHistory.send")(function* (key, action) {
+            const sessionKey = keyOf(session)
+            if (!sessionKey || !sameChannel(sessionKey, key)) {
+              return yield* Effect.fail(new ChannelPlatformError({ operation: "send", detail: "会话与目标频道不匹配" }))
+            }
+            const onlineBot = yield* readOnlineBot(session.bot)
+            if (!onlineBot) {
+              return yield* Effect.fail(new ChannelPlatformError({ operation: "send", detail: "机器人当前不在线" }))
+            }
+            const fragment = encodeAction(action)
+            const ids = yield* runPlatformPromise({
+              run: () => session.bot.sendMessage(key.channelId, fragment, session.event.referrer, { session }),
+              timeoutMs: PlatformSendTimeoutMs,
+              mapError: (error) => new ChannelPlatformError({ operation: "send", detail: describePlatformError(error) }),
             })
+            const firstId = ids[0]
+            if (typeof firstId !== "string" || firstId === "") {
+              return yield* Effect.fail(
+                new ChannelPlatformError({ operation: "send", detail: "平台未返回已确认的消息 ID" }),
+              )
+            }
+            const sentAt = (yield* DateTime.nowAsDate).getTime()
             const message = yield* Schema.decodeUnknownEffect(Message)(
               action.type === "sticker"
                 ? {
-                    id: ids[0],
-                    sender: session.selfId,
-                    time: Date.now(),
+                    id: firstId,
+                    sender: onlineBot.selfId,
+                    time: sentAt,
                     parts: [
                       {
                         type: "image",
@@ -793,16 +942,16 @@ export const createKoishiHistory = (
                     ...(action.quote ? { quote: action.quote } : {}),
                   }
                 : {
-                    id: ids[0],
-                    sender: session.selfId,
-                    time: Date.now(),
+                    id: firstId,
+                    sender: onlineBot.selfId,
+                    time: sentAt,
                     parts: action.parts,
                     ...(action.quote ? { quote: action.quote } : {}),
                   },
             ).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "send" })))
             const participant = yield* Schema.decodeUnknownEffect(Participant)({
-              id: session.selfId,
-              name: session.bot.user?.name || session.selfId,
+              id: onlineBot.selfId,
+              name: onlineBot.userName || onlineBot.selfId,
             }).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "send" })))
             yield* record(session, message, participant, "outgoing").pipe(
               Effect.mapError(() => new ChannelPlatformError({ operation: "send" })),
