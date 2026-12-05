@@ -4,6 +4,20 @@
 
 ---
 
+## 2026-12-06
+
+### 修复与改进
+- **Koishi `Session` / `Bot` 副作用封装与生命周期边界加固**：
+  - **私聊建档纳入数据库串行门控**：将私聊 `session.getChannel` 自动建档纳入 `databaseGate` 与 `Effect.uninterruptible` 保护，消除并发建档及锁外竞争。
+  - **连接世代追踪修复断线期间在途历史拉取竞态**：在 `KoishiHistory` 中引入按账号单调递增的连接世代号（Epoch）替代单纯依赖静态 `bot.sid`，防止在途 `getMessageList` 跨断线重连写回陈旧同步状态而漏补齐离线消息。
+  - **平台历史拉取与消息发送超时及卸载即刻释放**：为 `bot.getMessageList` 与 `bot.sendMessage` 补充超时保护、发送前频道匹配与在线状态校验、空消息 ID 校验，并在插件上下文 `dispose` 时立即中止挂起的底层平台调用。
+  - **中间件消费拦截与纯度原语封装**：按是否接管消息回合划分中间件职责——命中角色回复/防抖合并/旁听探头的消息消费后直接终止中间件链（避免触发后续指令纠错提示或重复响应），仅旁观入库的普通消息立即放行 `next()`；统一使用 `Effect.sync` 与 `DateTime.nowAsDate` 封装会话构造、过滤与时钟读取副作用。
+- **仓库级禁用非空断言与类型强转 Lint**：新增基于 TypeScript AST 的零依赖静态检查脚本 `scripts/lint.mjs`（`npm run lint`）及架构测试守护，全仓（`src/` 与 `test/`）禁止非空断言 `!` 与各类类型强转 `as T` / `<T>`（仅允许 `as const` 与 `satisfies`），并清零现存全部 32 处断言。
+- **统一 Effect 类型化错误流并清理命令式抛错**：将存储层（频道、历史、媒体、表情包、笔记、调度）、角色预设加载、YAML 读取、日程时间计算、唤醒参数校验及模型 HTTP 客户端中的非必要 `new Error`、`throw` 与同步 `decodeUnknownSync` 清理收口，缩小 `Effect.try` / `Effect.tryPromise` 至最小外部调用边界，业务分支统一通过 `Effect.fail`、`Result` 与 `Schema.decodeUnknownEffect` 表达。
+- **协作规则演进**：更新 `AGENTS.md` 为内部持续迭代阶段规范，补充 Effect 最小外部异常边界约定，并将写死的功能目录清单调整为支持语义子目录与新顶层模块的垂直切分及 DAG 单向依赖边界。
+
+---
+
 ## 2026-12-05
 
 ### 改进
