@@ -1,7 +1,24 @@
-import { Cause, Duration, Effect, Exit, Option, Schema } from "effect"
+import { createHash } from "node:crypto"
+import { Cause, Duration, Effect, Exit, Option, Redacted, Schema } from "effect"
 import { InvalidReply } from "./invalid-reply"
-import { type Channel } from "../channels/channel"
-import { type ModelInput, type ModelMessage, type ModelToolCall } from "../models/model"
+import { type Channel, type ChannelKey } from "../channels/channel"
+import type { CharacterId } from "../characters/character"
+import type {
+  ExtensionAction,
+  ExtensionTool,
+  ExtensionToolCallRecord,
+  ExtensionTriggerType,
+  InboundImage,
+  ToolCallContext,
+  ToolCallOutput,
+} from "../extensions/extension"
+import {
+  type ModelInput,
+  type ModelMessage,
+  type ModelTool,
+  type ModelToolCall,
+  type ModelUserPart,
+} from "../models/model"
 import { type NoteId } from "../notebook/note"
 import { NotebookQueryArguments, notebookQueryTool } from "./tools/notebook-query"
 import { ModelGateway } from "../models/gateway"
@@ -12,6 +29,18 @@ import { escapeXml } from "./context/xml"
 import { parseChannelResponse } from "./response/parse-xml"
 
 export const MaxParseRewriteRetries = 2
+
+export interface GenerateChannelResponseOptions {
+  readonly extensionTools?: ReadonlyArray<ExtensionTool>
+  readonly customActions?: ReadonlyArray<ExtensionAction>
+  readonly toolContext?: {
+    readonly characterId: CharacterId
+    readonly channel: ChannelKey
+    readonly direct: boolean
+    readonly triggerType: ExtensionTriggerType
+    readonly attachments: ReadonlyArray<InboundImage>
+  }
+}
 
 const parseArguments = Schema.decodeUnknownEffect(Schema.fromJsonString(NotebookQueryArguments), {
   onExcessProperty: "error",
@@ -28,6 +57,7 @@ type ParsedToolCall =
       readonly call: ModelToolCall
       readonly queries: (typeof NotebookQueryArguments.Type)["queries"]
     }
+  | { readonly type: "extension"; readonly call: ModelToolCall; readonly tool: ExtensionTool }
 
 const previewText = (value: string, maxChars = 600): string =>
   value.length <= maxChars ? value : `${value.slice(0, maxChars)}...(共${value.length}字符)`
@@ -40,6 +70,17 @@ const formatParseReceipt = (reason: string): string =>
     `</protocol-receipt>`,
   ].join("\n")
 
+const describeError = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+const decodeExtensionArguments = (raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly reason: string } => {
+  if (raw.trim() === "") return { ok: true, value: {} }
+  try {
+    return { ok: true, value: JSON.parse(raw) }
+  } catch (error) {
+    return { ok: false, reason: describeError(error) }
+  }
+}
+
 // 工具按调用顺序执行；最终无工具回复若 XML 解析出错，附带协议回执打回重写（最多重试 2 次）。
 export const generateChannelResponse = Effect.fn("generateChannelResponse")(function* (
   channel: Channel,
@@ -48,24 +89,53 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
   timezone: string,
   tryEnterCommit?: Effect.Effect<boolean>,
   webAccess?: boolean,
+  options?: GenerateChannelResponseOptions,
 ) {
   const model = yield* ModelGateway
   const notebook = yield* NotebookStore
+  const extensionTools = options?.extensionTools ?? []
+  const extensionToolsByName = new Map(extensionTools.map((tool) => [tool.definition.name, tool]))
+  const tools: readonly [ModelTool, ...ModelTool[]] = [
+    notebookQueryTool,
+    wakeUpTool,
+    ...extensionTools.map((tool) => tool.definition),
+  ]
   let input: ModelInput = {
     ...context,
-    tools: [notebookQueryTool, wakeUpTool],
+    tools,
     ...(webAccess === true ? { webAccess: true } : {}),
   }
   let noteIds = initialNoteIds
   let toolRounds = 0
   let parseRetries = 0
+  let nextGenImageIndex = 1
+  const generatedAttachments: InboundImage[] = []
+  const recordedToolCalls: ExtensionToolCallRecord[] = []
+
+  const readInboundImage = (ref: string): InboundImage | undefined =>
+    options?.toolContext?.attachments.find((item) => item.ref === ref) ??
+    generatedAttachments.find((item) => item.ref === ref)
+
+  const toolCallContext: ToolCallContext = {
+    characterId: options?.toolContext?.characterId ?? channel.presetId,
+    channel: options?.toolContext?.channel ?? { platform: channel.platform, channelId: channel.channelId },
+    direct: options?.toolContext?.direct ?? false,
+    triggerType: options?.toolContext?.triggerType ?? "message",
+    readInboundImage,
+  }
 
   while (true) {
     const output = yield* model.generate(input)
     if (output.toolCalls === undefined) {
-      const parsed = yield* Effect.exit(parseChannelResponse(output.text))
+      const parsed = yield* Effect.exit(parseChannelResponse(output.text, options?.customActions))
       if (Exit.isSuccess(parsed)) {
-        return { text: output.text, response: parsed.value, noteIds }
+        return {
+          text: output.text,
+          response: parsed.value,
+          noteIds,
+          generatedAttachments,
+          toolCalls: recordedToolCalls,
+        }
       }
       const failure = Cause.findErrorOption(parsed.cause)
       if (Option.isNone(failure) || parseRetries >= MaxParseRewriteRetries) {
@@ -115,23 +185,31 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
           )
           return { type: "wake-up", call, args }
         }
-        if (call.name !== "notebook-query") {
-          yield* Effect.logDebug(`模型请求了未注册的工具：[${call.id}] ${call.name}`)
-          return yield* Effect.fail(new InvalidReply({ reason: "未知工具" }))
+        if (call.name === "notebook-query") {
+          const args = yield* parseArguments(call.arguments).pipe(
+            Effect.tapError(() =>
+              Effect.logDebug(`工具参数校验失败：[${call.id}] notebook-query -> ${previewText(call.arguments, 300)}`),
+            ),
+            Effect.mapError(() => new InvalidReply({ reason: "记事本查询参数无效" })),
+          )
+          return { type: "notebook", call, queries: args.queries }
         }
-        const args = yield* parseArguments(call.arguments).pipe(
-          Effect.tapError(() =>
-            Effect.logDebug(`工具参数校验失败：[${call.id}] notebook-query -> ${previewText(call.arguments, 300)}`),
-          ),
-          Effect.mapError(() => new InvalidReply({ reason: "记事本查询参数无效" })),
-        )
-        return { type: "notebook", call, queries: args.queries }
+        const extensionTool = extensionToolsByName.get(call.name)
+        if (extensionTool !== undefined) {
+          return { type: "extension", call, tool: extensionTool }
+        }
+        yield* Effect.logDebug(`模型请求了未注册的工具：[${call.id}] ${call.name}`)
+        return yield* Effect.fail(new InvalidReply({ reason: "未知工具" }))
       }),
     )
 
     if (
       tryEnterCommit !== undefined &&
-      calls.some((item) => item.type === "wake-up" && item.args.operation !== "query")
+      calls.some(
+        (item) =>
+          (item.type === "wake-up" && item.args.operation !== "query") ||
+          (item.type === "extension" && item.tool.write === true),
+      )
     ) {
       const allowed = yield* tryEnterCommit
       if (!allowed) {
@@ -140,6 +218,7 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
       }
     }
 
+    const roundGeneratedImages: InboundImage[] = []
     const results = yield* Effect.forEach(calls, (item) =>
       Effect.gen(function* () {
         if (item.type === "wake-up") {
@@ -152,20 +231,79 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
             summary: `[${item.call.id}] wake-up[${item.args.operation}]（${Math.round(Duration.toMillis(elapsed))}ms） -> ${previewText(content)}`,
           }
         }
-        const [elapsed, pages] = yield* Effect.timed(
-          Effect.forEach(item.queries, (query) => notebook.query(channel.id, query), {
-            concurrency: "unbounded",
-          }),
+        if (item.type === "notebook") {
+          const [elapsed, pages] = yield* Effect.timed(
+            Effect.forEach(item.queries, (query) => notebook.query(channel.id, query), {
+              concurrency: "unbounded",
+            }),
+          )
+          const totalNotes = pages.reduce((sum, page) => sum + page.notes.length, 0)
+          const content = JSON.stringify({ results: pages })
+          return {
+            callId: item.call.id,
+            content,
+            noteIds: pages.flatMap((page) =>
+              page.notes.flatMap((note) => [note.id, ...note.relations.map((relation) => relation.note.id)]),
+            ),
+            summary: `[${item.call.id}] notebook-query（${item.queries.length}项查询，命中${totalNotes}条，${Math.round(Duration.toMillis(elapsed))}ms） -> ${previewText(content)}`,
+          }
+        }
+        const decoded = decodeExtensionArguments(item.call.arguments)
+        const [elapsed, toolOutput] = yield* Effect.timed(
+          decoded.ok
+            ? Effect.tryPromise({
+                try: () => Promise.resolve(item.tool.execute(decoded.value, toolCallContext)),
+                catch: (error) => error,
+              }).pipe(
+                Effect.catch((error) =>
+                  Effect.succeed<ToolCallOutput>({
+                    ok: false,
+                    content: JSON.stringify({
+                      ok: false,
+                      error: "tool_execution_failed",
+                      detail: describeError(error),
+                    }),
+                  }),
+                ),
+              )
+            : Effect.succeed<ToolCallOutput>({
+                ok: false,
+                content: JSON.stringify({
+                  ok: false,
+                  error: "invalid_arguments",
+                  detail: decoded.reason,
+                }),
+              }),
         )
-        const totalNotes = pages.reduce((sum, page) => sum + page.notes.length, 0)
-        const content = JSON.stringify({ results: pages })
+        recordedToolCalls.push({
+          name: item.tool.definition.name,
+          ok: toolOutput.ok,
+          content: toolOutput.content,
+        })
+        const addedRefs: string[] = []
+        if (toolOutput.images !== undefined && toolOutput.images.length > 0) {
+          for (const image of toolOutput.images) {
+            if (image.bytes.byteLength === 0) continue
+            const ref = `gen_${nextGenImageIndex++}`
+            const sha256 = image.sha256 ?? createHash("sha256").update(image.bytes).digest("hex")
+            const attachment: InboundImage = {
+              ref,
+              sha256,
+              mimeType: image.mimeType,
+              byteLength: image.bytes.byteLength,
+              bytes: image.bytes,
+            }
+            generatedAttachments.push(attachment)
+            roundGeneratedImages.push(attachment)
+            addedRefs.push(ref)
+          }
+        }
+        const imageHint = addedRefs.length > 0 ? `，产出图片=[${addedRefs.join(", ")}]` : ""
         return {
           callId: item.call.id,
-          content,
-          noteIds: pages.flatMap((page) =>
-            page.notes.flatMap((note) => [note.id, ...note.relations.map((relation) => relation.note.id)]),
-          ),
-          summary: `[${item.call.id}] notebook-query（${item.queries.length}项查询，命中${totalNotes}条，${Math.round(Duration.toMillis(elapsed))}ms） -> ${previewText(content)}`,
+          content: toolOutput.content,
+          noteIds: [],
+          summary: `[${item.call.id}] ${item.tool.definition.name}[ok=${toolOutput.ok}]（${Math.round(Duration.toMillis(elapsed))}ms${imageHint}） -> ${previewText(toolOutput.content)}`,
         }
       }),
     )
@@ -177,6 +315,24 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
       toolCallId: result.callId,
       content: result.content,
     }))
+    const previewMessages: ReadonlyArray<ModelMessage> =
+      roundGeneratedImages.length > 0 && model.capabilities.imageInput
+        ? [
+            {
+              role: "user",
+              content: roundGeneratedImages.flatMap((image): ReadonlyArray<ModelUserPart> => [
+                { type: "text", text: `<attachment ref="${escapeXml(image.ref)}" source="tool" />` },
+                {
+                  type: "image",
+                  sha256: image.sha256,
+                  mimeType: image.mimeType,
+                  byteLength: image.byteLength,
+                  data: Redacted.make(Buffer.from(image.bytes).toString("base64")),
+                },
+              ]),
+            },
+          ]
+        : []
     input = {
       ...input,
       messages: [
@@ -188,6 +344,7 @@ export const generateChannelResponse = Effect.fn("generateChannelResponse")(func
           ...(output.continuation === undefined ? {} : { continuation: output.continuation }),
         },
         ...toolMessages,
+        ...previewMessages,
       ],
     }
   }

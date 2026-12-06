@@ -18,3 +18,4 @@ export type ChannelTrigger =
   | { readonly type: "schedule"; readonly run: ScheduleRun; readonly text: string; readonly time: number }
   | { readonly type: "next-reply"; readonly reason: string; readonly time: number }
   | { readonly type: "ambient"; readonly reason: string; readonly time: number }
+  | { readonly type: "external"; readonly reason: string; readonly source?: string; readonly time: number }

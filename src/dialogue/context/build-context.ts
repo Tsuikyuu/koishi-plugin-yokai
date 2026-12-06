@@ -19,6 +19,8 @@ export const buildChannelContext: ChannelContextBuilder = ({
   routine,
   attachments,
   webAccess,
+  customActions,
+  extraContext,
 }) => {
   const state = channel.state
   const time = now
@@ -27,7 +29,9 @@ export const buildChannelContext: ChannelContextBuilder = ({
       ? `<trigger reason="${escapeXml(trigger.reason ?? "message")}" messageid="${escapeXml(trigger.messages[0].id)}">${escapeXml(trigger.reason ?? "")}</trigger>`
       : trigger.type === "schedule"
         ? `<trigger reason="wake-up" scheduleid="${escapeXml(trigger.run.scheduleId)}" scheduled_at="${trigger.run.scheduledAt.getTime()}">${escapeXml(trigger.text)}</trigger>`
-        : `<trigger reason="${trigger.type}" time="${trigger.time}">${escapeXml(trigger.reason)}</trigger>`
+        : trigger.type === "external"
+          ? `<trigger reason="external"${trigger.source === undefined ? "" : ` source="${escapeXml(trigger.source)}"`} time="${trigger.time}">${escapeXml(trigger.reason)}</trigger>`
+          : `<trigger reason="${trigger.type}" time="${trigger.time}">${escapeXml(trigger.reason)}</trigger>`
   const refs = new Map(attachments.map((attachment) => [`${attachment.messageId}:${attachment.part}`, attachment.ref]))
   const knownStickers = new Map<string, KnownStickerView>(
     stickers.map((sticker) => [sticker.sha256, { id: sticker.id, summary: sticker.summary }]),
@@ -83,10 +87,24 @@ export const buildChannelContext: ChannelContextBuilder = ({
               "# 本次旁听探头",
               `${trigger.reason}。没人直接点名你；请浏览最新聊天记录：遇到真正感兴趣、接得上梗的话题可以自然插话或发表情包（想继续聊可附带 next-reply），看到喜欢的梗图也可以只用 sticker-save 默默收藏而不说话；若插不上话或没兴趣，保持空 actions 继续潜水即可。`,
             ]
-          : [
-              "# 本次短期唤醒",
-              "你之前设置的短期关注条件已满足，具体内容见 trigger。请结合最新聊天记录决定是否接话、发表情包或保持沉默（空 actions）；若仍需继续留意后续动静，可再次输出 next-reply。",
-            ]),
+          : trigger.type === "external"
+            ? [
+                "# 本次外部事件唤醒",
+                "收到了外部事件通知，具体内容见 trigger。请结合当前情境决定是否发言或采取动作；若无需对外发言，保持空 actions 即可。",
+              ]
+            : [
+                "# 本次短期唤醒",
+                "你之前设置的短期关注条件已满足，具体内容见 trigger。请结合最新聊天记录决定是否接话、发表情包或保持沉默（空 actions）；若仍需继续留意后续动静，可再次输出 next-reply。",
+              ]),
+    ...(customActions !== undefined && customActions.length > 0
+      ? [
+          "# 扩展动作",
+          `<available-actions>\n${customActions.map((action) => `- ${action.prompt}`).join("\n")}\n</available-actions>`,
+        ]
+      : []),
+    ...(extraContext !== undefined && extraContext.length > 0
+      ? extraContext.flatMap((block) => (block.title ? [`# ${block.title}`, block.content] : [block.content]))
+      : []),
     "# 提示",
     `- 消息最开头的“${preset.character.name}”（若存在）只是一个对你的称呼，并不与后面的词构成组合关系，如：“${preset.character.name}硬盘怎么扩容”实际上是在问“硬盘怎么扩容？”`,
     "- 并非每一条消息都需要回复",

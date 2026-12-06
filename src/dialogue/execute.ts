@@ -1,4 +1,4 @@
-import { DateTime, Effect, Layer, Random, Schema } from "effect"
+import { DateTime, Effect, Layer, Option, Random, Schema } from "effect"
 import { InvalidReply } from "./invalid-reply"
 import { channelIdOf, type Channel, type ChannelKey } from "../channels/channel"
 import type { Message } from "../channels/message"
@@ -27,6 +27,8 @@ import { executeNoteAction, loadRecentNotes } from "../notebook/execute-actions"
 import { generateChannelResponse } from "./tool-loop"
 import { countAvailableImages, loadImageAttachments } from "./context/attachments"
 import type { MessageAction, StickerDelivery } from "../channels/message-action"
+import type { ActionExecutionContext, ExtensionAction, InboundImage, ParsedCustomAction } from "../extensions/extension"
+import { ExtensionError, ExtensionRegistry } from "../extensions/registry"
 import type { NoteAction } from "../notebook/note"
 import type { RoutineAction } from "../characters/routine"
 
@@ -55,12 +57,16 @@ type Execution =
   | { readonly type: "sticker-delete"; readonly stickerId: StickerId }
   | { readonly type: "note-add"; readonly action: NoteAction }
   | { readonly type: "routine"; readonly action: RoutineAction }
+  | { readonly type: "custom"; readonly action: ParsedCustomAction; readonly spec: ExtensionAction }
 
 // 同一轮连发多条气泡时，按下一条内容的打字或选图耗时计算拟人化停顿（首条外发动作不等待）。
-export const outboundPacingMs = (action: MessageAction | StickerDelivery, jitter: number): number => {
+export const outboundPacingMs = (
+  action: MessageAction | StickerDelivery | { readonly type: "custom" },
+  jitter: number,
+): number => {
   const clamped = Math.min(1, Math.max(0, jitter))
   const scale = 0.85 + clamped * 0.3
-  if (action.type === "sticker") {
+  if (action.type === "sticker" || action.type === "custom") {
     return Math.round(600 * scale)
   }
   const units = action.parts.reduce((sum, part) => sum + (part.type === "text" ? [...part.text].length : 2), 0)
@@ -86,6 +92,7 @@ export const ChannelRoleplayLive = (
       const platform = yield* ChannelPlatform
       const model = yield* ModelGateway
       const scheduler = yield* Scheduler
+      const extensions = yield* Effect.serviceOption(ExtensionRegistry)
       yield* validateChannelPresets
 
       const execute = Effect.fn("ChannelRoleplay.execute")(function* (
@@ -117,6 +124,20 @@ export const ChannelRoleplayLive = (
           : []
         const notes = yield* loadRecentNotes(channel.id).pipe(Effect.provideService(NotebookStore, notebook))
         const routine = routines === undefined ? undefined : yield* routines.get(channel.presetId)
+        const channelKey: ChannelKey = { platform: channel.platform, channelId: channel.channelId }
+        const extensionTools = Option.isSome(extensions)
+          ? yield* extensions.value.listTools(channel.presetId)
+          : []
+        const customActions = Option.isSome(extensions)
+          ? yield* extensions.value.listActions(channel.presetId)
+          : []
+        const extraContext = Option.isSome(extensions)
+          ? yield* extensions.value.collectContext({
+              characterId: channel.presetId,
+              channel: channelKey,
+              direct: history.direct,
+            })
+          : []
         const now = yield* DateTime.nowAsDate
         const context = yield* Effect.try({
           try: () =>
@@ -132,6 +153,8 @@ export const ChannelRoleplayLive = (
               now: now.getTime(),
               attachments,
               ...(webAccess ? { webAccess: true } : {}),
+              ...(customActions.length > 0 ? { customActions } : {}),
+              ...(extraContext.length > 0 ? { extraContext } : {}),
             }),
           catch: (error) => new InvalidReply({ reason: error instanceof Error ? error.message : "角色上下文组装失败" }),
         })
@@ -167,6 +190,17 @@ export const ChannelRoleplayLive = (
           timezone,
           options?.tryEnterCommit,
           webAccess,
+          {
+            extensionTools,
+            customActions,
+            toolContext: {
+              characterId: channel.presetId,
+              channel: channelKey,
+              direct: history.direct,
+              triggerType: trigger.type,
+              attachments,
+            },
+          },
         ).pipe(
           Effect.provideService(ModelGateway, model),
           Effect.provideService(NotebookStore, notebook),
@@ -178,13 +212,25 @@ export const ChannelRoleplayLive = (
         }
         yield* Effect.logDebug(`模型最终输出：\n${output.text}`)
         const response = output.response
-        const messageIds = new Set([
+        const messageIds = new Set<string>([
           ...history.messages.map((message) => message.id),
           ...(trigger.type === "message" ? trigger.messages.map((message) => message.id) : []),
         ])
         const participantIds = new Set<string>(history.participants.map((participant) => participant.id))
         const noteIds = new Set(output.noteIds)
-        const attachmentsByRef = new Map(attachments.map((item) => [item.ref, item]))
+        const attachmentsByRef = new Map<string, InboundImage>([
+          ...attachments.map((item): readonly [string, InboundImage] => [item.ref, item]),
+          ...output.generatedAttachments.map((item): readonly [string, InboundImage] => [item.ref, item]),
+        ])
+        const customActionsByName = new Map(customActions.map((item) => [item.name, item]))
+        const actionContext: ActionExecutionContext = {
+          characterId: channel.presetId,
+          channel: channelKey,
+          direct: history.direct,
+          messageIds,
+          participantIds,
+          readAttachment: (ref) => attachmentsByRef.get(ref),
+        }
         const workingStickers = new Map<StickerId, WorkingSticker>(
           currentStickers.map((item) => [item.id, { summary: item.summary, sha256: item.sha256 }]),
         )
@@ -293,6 +339,20 @@ export const ChannelRoleplayLive = (
             })
             continue
           }
+          if (action.type === "custom") {
+            const spec = customActionsByName.get(action.name)
+            if (spec === undefined) {
+              return yield* Effect.fail(new InvalidReply({ reason: `未注册的扩展动作 <${action.name}>` }))
+            }
+            if (spec.validate !== undefined) {
+              const reason = spec.validate(action, actionContext)
+              if (reason !== undefined && reason.trim() !== "") {
+                return yield* Effect.fail(new InvalidReply({ reason }))
+              }
+            }
+            executions.push({ type: "custom", action, spec })
+            continue
+          }
           if (action.type === "note-add" && action.links?.some((link) => !noteIds.has(link.noteId))) {
             return yield* Effect.fail(new InvalidReply({ reason: "笔记引用不在当前上下文中" }))
           }
@@ -313,9 +373,18 @@ export const ChannelRoleplayLive = (
         let completedActions = 0
         let spoke = false
         for (const execution of executions) {
-          if ((execution.type === "message" || execution.type === "sticker") && spoke) {
+          if (
+            (execution.type === "message" ||
+              execution.type === "sticker" ||
+              (execution.type === "custom" && execution.spec.outbound === true)) &&
+            spoke
+          ) {
             const delayMs = outboundPacingMs(
-              execution.type === "message" ? execution.action : execution.delivery,
+              execution.type === "message"
+                ? execution.action
+                : execution.type === "sticker"
+                  ? execution.delivery
+                  : { type: "custom" },
               yield* Random.next,
             )
             yield* Effect.sleep(`${delayMs} millis`)
@@ -367,6 +436,18 @@ export const ChannelRoleplayLive = (
                       ),
                     )
               break
+            case "custom":
+              if (execution.spec.outbound === true) spoke = true
+              actionEffect = Effect.tryPromise({
+                try: () => Promise.resolve(execution.spec.execute(execution.action, actionContext)),
+                catch: (error) =>
+                  new ExtensionError({
+                    operation: "action",
+                    name: execution.action.name,
+                    detail: error instanceof Error ? error.message : String(error),
+                  }),
+              })
+              break
           }
           yield* actionEffect.pipe(
             Effect.mapError((cause) => new ChannelExecutionError({ stage: "actions", completedActions, cause })),
@@ -380,6 +461,17 @@ export const ChannelRoleplayLive = (
         }
         if (response.nextReplies.length > 0) {
           yield* triggers.register(channel, response.nextReplies, (yield* DateTime.nowAsDate).getTime())
+        }
+        if (Option.isSome(extensions)) {
+          yield* extensions.value.emitTurnCommitted({
+            characterId: channel.presetId,
+            channel: channelKey,
+            direct: history.direct,
+            triggerType: trigger.type,
+            actionsExecuted: completedActions,
+            spoke,
+            toolCalls: output.toolCalls,
+          })
         }
         return { actionsExecuted: completedActions, spoke }
       })
@@ -471,6 +563,26 @@ export const ChannelRoleplayLive = (
             return yield* execute(
               channel,
               { type: "ambient", reason: trigger.reason, time: trigger.time },
+              options?.tryEnterCommit === undefined ? undefined : { tryEnterCommit: options.tryEnterCommit },
+            )
+          }),
+        external: (trigger, options) =>
+          Effect.gen(function* () {
+            const channel =
+              trigger.autoBind === true && trigger.presetId !== undefined
+                ? yield* initializeChannel(trigger.channel, trigger.presetId).pipe(
+                    Effect.provideService(ChannelStore, channels),
+                    Effect.provideService(CharacterCatalog, characters),
+                  )
+                : yield* bound(channels, trigger.channel)
+            return yield* execute(
+              channel,
+              {
+                type: "external",
+                reason: trigger.reason,
+                ...(trigger.source === undefined ? {} : { source: trigger.source }),
+                time: trigger.time,
+              },
               options?.tryEnterCommit === undefined ? undefined : { tryEnterCommit: options.tryEnterCommit },
             )
           }),

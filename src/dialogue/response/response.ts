@@ -46,6 +46,15 @@ export const StickerDeleteAction = Schema.Struct({
 })
 export type StickerDeleteAction = typeof StickerDeleteAction.Type
 
+// 外部插件通过 ctx.yokai.registerActions 声明的自定义动作。
+export const CustomAction = Schema.Struct({
+  type: Schema.Literal("custom"),
+  name: Schema.NonEmptyString,
+  attributes: Schema.Record(Schema.String, Schema.String),
+  text: Schema.String,
+})
+export type CustomAction = typeof CustomAction.Type
+
 // 频道响应动作顺序就是执行顺序；短期唤醒独立于执行动作，在回合末尾注册。
 export const ChannelResponse = Schema.Struct({
   think: Schema.String,
@@ -58,6 +67,7 @@ export const ChannelResponse = Schema.Struct({
       StickerDeleteAction,
       NoteAction,
       RoutineAction,
+      CustomAction,
     ]),
   ),
   status: ChannelStatePatch,

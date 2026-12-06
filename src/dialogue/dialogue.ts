@@ -11,6 +11,7 @@ import type { ModelError } from "../models/model"
 import type { ChannelNotFound, ChannelStoreError } from "../channels/store"
 import type { NotebookStoreError, NoteNotFound } from "../notebook/store"
 import type { ChannelPlatformError } from "../channels/messaging"
+import type { ExtensionError } from "../extensions/registry"
 import type { ProactiveTrigger } from "./next-reply/triggers"
 import type { ResponseParseError } from "./response/parser"
 import type { ScheduleStoreError, ScheduleNotFound } from "../scheduling/store"
@@ -30,6 +31,7 @@ export class ChannelExecutionError extends Data.TaggedError("ChannelExecutionErr
     | ChannelNotFound
     | CharacterRoutineError
     | InvalidSchedule
+    | ExtensionError
 }> {
   override get message(): string {
     const detail = this.cause.message || this.cause._tag
@@ -85,6 +87,17 @@ export class ChannelRoleplay extends Context.Service<
     ) => Effect.Effect<ChannelTurnResult, ChannelReplyError>
     readonly ambient: (
       trigger: ProactiveTrigger,
+      options?: { readonly tryEnterCommit?: Effect.Effect<boolean> },
+    ) => Effect.Effect<ChannelTurnResult, ChannelReplyError>
+    readonly external: (
+      trigger: {
+        readonly channel: ChannelKey
+        readonly reason: string
+        readonly source?: string
+        readonly time: number
+        readonly autoBind?: boolean
+        readonly presetId?: CharacterId
+      },
       options?: { readonly tryEnterCommit?: Effect.Effect<boolean> },
     ) => Effect.Effect<ChannelTurnResult, ChannelReplyError>
   }

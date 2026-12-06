@@ -1,4 +1,5 @@
 import { Effect, Schema, SchemaIssue } from "effect"
+import type { ExtensionAction } from "../../extensions/extension"
 import { ChannelResponse } from "./response"
 import { ResponseParseError, type ChannelResponseParser } from "./parser"
 import { attributes, container, invalid, messageSegments, responseSections, text } from "./xml-reader"
@@ -39,7 +40,14 @@ const trimParts = (segments: ReadonlyArray<MessageSegment>): ReadonlyArray<Outbo
 }
 
 // 纯解析供提示词中的预设示例复用；运行时入口将解析失败映射为类型化错误。
-export const decodeChannelResponse = (xml: string): ChannelResponse => {
+export const decodeChannelResponse = (
+  xml: string,
+  customActions?: ReadonlyArray<ExtensionAction>,
+): ChannelResponse => {
+  const customActionMap =
+    customActions === undefined || customActions.length === 0
+      ? undefined
+      : new Map(customActions.map((action) => [action.name, action]))
   const { think, actions, status, nextReplies } = responseSections(xml)
   attributes(think)
   const parsedActions = container(actions).map((node) => {
@@ -99,8 +107,27 @@ export const decodeChannelResponse = (xml: string): ChannelResponse => {
       }
       case "next-reply":
         return invalid("<next-reply /> 应放在 <response> 末尾（</actions> 或 </status> 之后），不能写在 <actions> 内")
-      default:
-        return invalid(`actions 包含不支持的元素 <${node.name}>`)
+      default: {
+        const spec = customActionMap?.get(node.name)
+        if (spec === undefined) {
+          return invalid(`actions 包含不支持的元素 <${node.name}>`)
+        }
+        attributes(node, spec.requiredAttributes ?? [], spec.optionalAttributes ?? [])
+        const bodyMode = spec.body ?? "empty"
+        const rawText = text(node)
+        if (bodyMode === "empty" && rawText.trim() !== "") {
+          return invalid(`<${node.name} /> 必须是空元素`)
+        }
+        if (bodyMode === "text" && rawText.trim() === "") {
+          return invalid(`<${node.name}> 正文不能为空`)
+        }
+        return {
+          type: "custom",
+          name: node.name,
+          attributes: { ...node.attributes },
+          text: bodyMode === "empty" ? "" : bodyMode === "text" ? rawText.trim() : rawText,
+        }
+      }
     }
   })
   const parsedNextReplies = nextReplies.map((node, index) => {
@@ -154,9 +181,9 @@ export const decodeChannelResponse = (xml: string): ChannelResponse => {
   }
 }
 
-export const parseChannelResponse: ChannelResponseParser = (xml) =>
+export const parseChannelResponse: ChannelResponseParser = (xml, customActions) =>
   Effect.try({
-    try: () => decodeChannelResponse(xml),
+    try: () => decodeChannelResponse(xml, customActions),
     catch: (error) =>
       error instanceof ResponseParseError
         ? error

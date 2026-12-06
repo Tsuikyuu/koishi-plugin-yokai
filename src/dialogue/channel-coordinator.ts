@@ -4,8 +4,10 @@ import { messageText, type Message, type ParticipantId } from "../channels/messa
 import type { CharacterId } from "../characters/character"
 import type { ScheduleTask } from "../scheduling/schedule"
 import type { ProactiveTrigger } from "./next-reply/triggers"
-import type { ChannelCoordinator, ChannelTurnRunner, IncomingSubmission } from "./coordinator"
+import type { ChannelCoordinator, ChannelTurnRunner, ExternalTriggerJob, IncomingSubmission } from "./coordinator"
 import type { DebounceConfig } from "./trigger"
+
+export const MaxExternalQueueDepth = 8
 
 interface MessageBatch<Ctx> {
   readonly key: ChannelKey
@@ -32,6 +34,11 @@ type InstantJob<ScheduleError> =
       readonly task: ScheduleTask
       readonly done: Deferred.Deferred<void, ScheduleError>
     }
+  | {
+      readonly type: "external"
+      readonly job: ExternalTriggerJob
+      readonly done: Deferred.Deferred<void>
+    }
 
 type ActiveTurn<Ctx, ScheduleError> =
   | {
@@ -50,6 +57,10 @@ type ActiveTurn<Ctx, ScheduleError> =
   | {
       readonly type: "scheduled"
       readonly job: Extract<InstantJob<ScheduleError>, { readonly type: "scheduled" }>
+    }
+  | {
+      readonly type: "external"
+      readonly job: Extract<InstantJob<ScheduleError>, { readonly type: "external" }>
     }
 
 interface ChannelEntry<Ctx, ScheduleError> {
@@ -75,6 +86,10 @@ type WorkerStep<Ctx, ScheduleError> =
   | {
       readonly kind: "scheduled"
       readonly job: Extract<InstantJob<ScheduleError>, { readonly type: "scheduled" }>
+    }
+  | {
+      readonly kind: "external"
+      readonly job: Extract<InstantJob<ScheduleError>, { readonly type: "external" }>
     }
 
 type RacedTurnOutcome =
@@ -139,7 +154,12 @@ export const makeChannelCoordinator = <Ctx, ScheduleError = never>(
     const makeTryEnterCommit = (channelId: ChannelId, cancel: Deferred.Deferred<void>): Effect.Effect<boolean> =>
       Ref.modify(states, (all) => {
         const entry = all.get(channelId)
-        if (entry?.active === undefined || entry.active.type === "scheduled" || entry.active.cancel !== cancel) {
+        if (
+          entry?.active === undefined ||
+          entry.active.type === "scheduled" ||
+          entry.active.type === "external" ||
+          entry.active.cancel !== cancel
+        ) {
           return [false, all]
         }
         if (!entry.active.interruptible) {
@@ -192,6 +212,15 @@ export const makeChannelCoordinator = <Ctx, ScheduleError = never>(
             }
             return [{ kind: "scheduled", job: firstJob }, new Map(all).set(channelId, updated)]
           }
+          if (firstJob.type === "external") {
+            const updated: ChannelEntry<Ctx, ScheduleError> = {
+              ...entry,
+              instantQueue: rest,
+              wakeDebounce: undefined,
+              active: { type: "external", job: firstJob },
+            }
+            return [{ kind: "external", job: firstJob }, new Map(all).set(channelId, updated)]
+          }
           const cancel = Deferred.makeUnsafe<void>()
           const updated: ChannelEntry<Ctx, ScheduleError> = {
             ...entry,
@@ -212,7 +241,12 @@ export const makeChannelCoordinator = <Ctx, ScheduleError = never>(
     ): Effect.Effect<boolean> =>
       Ref.modify(states, (all) => {
         const entry = all.get(channelId)
-        if (entry?.active === undefined || entry.active.type === "scheduled" || entry.active.cancel !== cancel) {
+        if (
+          entry?.active === undefined ||
+          entry.active.type === "scheduled" ||
+          entry.active.type === "external" ||
+          entry.active.cancel !== cancel
+        ) {
           return [true, all]
         }
         return [false, new Map(all).set(channelId, { ...entry, active: undefined })]
@@ -239,6 +273,13 @@ export const makeChannelCoordinator = <Ctx, ScheduleError = never>(
           }
           if (step.kind === "scheduled") {
             const exit = yield* Effect.exit(runner.runScheduled(step.job.task))
+            yield* finishScheduledTurn(channelId)
+            yield* Deferred.done(step.job.done, exit)
+            continue
+          }
+          if (step.kind === "external") {
+            const runExternal = runner.runExternal
+            const exit = yield* Effect.exit(runExternal === undefined ? Effect.void : runExternal(step.job.job))
             yield* finishScheduledTurn(channelId)
             yield* Deferred.done(step.job.done, exit)
             continue
@@ -505,6 +546,52 @@ export const makeChannelCoordinator = <Ctx, ScheduleError = never>(
             yield* spawn(worker(channelId))
           }
           return yield* Deferred.await(done)
+        }),
+
+      submitExternal: (job) =>
+        Effect.gen(function* () {
+          const channelId = channelIdOf(job.channel)
+          const done = Deferred.makeUnsafe<void>()
+          const decision = yield* Ref.modify(
+            states,
+            (
+              all,
+            ): readonly [
+              { readonly accepted: boolean; readonly startWorker: boolean },
+              ReadonlyMap<ChannelId, ChannelEntry<Ctx, ScheduleError>>,
+            ] => {
+              const entry = all.get(channelId)
+              const queuedJob: InstantJob<ScheduleError> = { type: "external", job, done }
+              if (entry === undefined) {
+                const created: ChannelEntry<Ctx, ScheduleError> = {
+                  pendingBatch: undefined,
+                  instantQueue: [queuedJob],
+                  active: undefined,
+                  wakeDebounce: undefined,
+                }
+                return [{ accepted: true, startWorker: true }, new Map(all).set(channelId, created)]
+              }
+              const externalCount = entry.instantQueue.filter((item) => item.type === "external").length
+              if (externalCount >= MaxExternalQueueDepth) {
+                return [{ accepted: false, startWorker: false }, all]
+              }
+              return [
+                { accepted: true, startWorker: false },
+                new Map(all).set(channelId, { ...entry, instantQueue: [...entry.instantQueue, queuedJob] }),
+              ]
+            },
+          )
+          if (!decision.accepted) {
+            yield* Effect.logWarning(`外部事件唤醒队列已满（上限 ${MaxExternalQueueDepth}），丢弃本次触发`).pipe(
+              Effect.annotateLogs({ channel: channelId, trigger: "external" }),
+            )
+            return false
+          }
+          if (decision.startWorker) {
+            yield* spawn(worker(channelId))
+          }
+          yield* Deferred.await(done)
+          return true
         }),
     }
   })

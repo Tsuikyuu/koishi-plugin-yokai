@@ -23,6 +23,15 @@ export interface ReadyMessageBatch<Ctx> {
   readonly reason?: string
 }
 
+export interface ExternalTriggerJob {
+  readonly channel: ChannelKey
+  readonly reason: string
+  readonly source?: string
+  readonly time: number
+  readonly autoBind?: boolean
+  readonly presetId?: CharacterId
+}
+
 export interface ChannelTurnRunner<Ctx, ScheduleError = never> {
   readonly runMessage: (
     batch: ReadyMessageBatch<Ctx>,
@@ -37,6 +46,7 @@ export interface ChannelTurnRunner<Ctx, ScheduleError = never> {
     tryEnterCommit: Effect.Effect<boolean>,
   ) => Effect.Effect<void>
   readonly runScheduled: (task: ScheduleTask) => Effect.Effect<void, ScheduleError>
+  readonly runExternal?: (job: ExternalTriggerJob) => Effect.Effect<void>
 }
 
 export interface ChannelCoordinator<Ctx, ScheduleError = never> {
@@ -44,4 +54,5 @@ export interface ChannelCoordinator<Ctx, ScheduleError = never> {
   readonly submitProactive: (trigger: ProactiveTrigger) => Effect.Effect<void>
   readonly submitAmbient: (trigger: ProactiveTrigger) => Effect.Effect<void>
   readonly submitScheduled: (key: ChannelKey, task: ScheduleTask) => Effect.Effect<void, ScheduleError>
+  readonly submitExternal: (job: ExternalTriggerJob) => Effect.Effect<boolean>
 }
