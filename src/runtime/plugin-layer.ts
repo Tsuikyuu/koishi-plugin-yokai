@@ -273,6 +273,26 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
         Effect.sync(() =>
           ctx.plugin(YokaiKoishiService, {
             registry: extensionRegistry,
+            emitEvent: async (event) => {
+              const recorded = extensionRegistry.recordEvent(event)
+              if (event.wake !== true) return true
+              const exit = await Effect.runPromise(
+                Fiber.await(
+                  run(
+                    coordinator.submitExternal({
+                      channel: event.channel,
+                      reason: event.wakeReason ?? (recorded.text !== "" ? recorded.text : `<${recorded.name} />`),
+                      source: `event:${recorded.name}`,
+                      time: recorded.time,
+                      ...(event.autoBind === undefined ? {} : { autoBind: event.autoBind }),
+                      presetId: event.presetId ?? config.characterId,
+                    }),
+                  ),
+                ),
+              )
+              if (Exit.isSuccess(exit)) return exit.value
+              throw Cause.squash(exit.cause)
+            },
             submitTrigger: (trigger) =>
               Effect.runPromise(
                 Fiber.await(

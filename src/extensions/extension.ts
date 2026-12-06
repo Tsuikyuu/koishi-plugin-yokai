@@ -21,6 +21,8 @@ export const BuiltInActionNames: ReadonlySet<string> = new Set([
   "next-reply",
 ])
 
+export const BuiltInHistoryTags: ReadonlySet<string> = new Set(["message"])
+
 export interface ExtensionScope {
   readonly characterId?: CharacterId
 }
@@ -90,6 +92,31 @@ export interface ExtensionAction {
   readonly execute: (action: ParsedCustomAction, context: ActionExecutionContext) => Promise<void> | void
 }
 
+export interface ExtensionEventDeclaration {
+  readonly name: string
+  readonly attributes?: ReadonlyArray<string>
+  readonly prompt: string
+}
+
+export interface ChannelEventInput {
+  readonly channel: ChannelKey
+  readonly name: string
+  readonly attributes?: Readonly<Record<string, string>>
+  readonly text?: string
+  readonly time?: number
+  readonly wake?: boolean
+  readonly wakeReason?: string
+  readonly autoBind?: boolean
+  readonly presetId?: CharacterId
+}
+
+export interface RecordedChannelEvent {
+  readonly name: string
+  readonly attributes: Readonly<Record<string, string>>
+  readonly text: string
+  readonly time: number
+}
+
 export interface ExtensionContextQuery {
   readonly characterId: CharacterId
   readonly channel: ChannelKey
@@ -135,7 +162,12 @@ export type TurnCommittedListener = (event: TurnCommittedEvent) => Promise<void>
 export interface YokaiService {
   readonly registerTools: (tools: ReadonlyArray<ExtensionTool>, scope?: ExtensionScope) => ExtensionDispose
   readonly registerActions: (actions: ReadonlyArray<ExtensionAction>, scope?: ExtensionScope) => ExtensionDispose
+  readonly registerEvents: (
+    events: ReadonlyArray<ExtensionEventDeclaration>,
+    scope?: ExtensionScope,
+  ) => ExtensionDispose
   readonly registerContext: (provider: ExtensionContextProvider, scope?: ExtensionScope) => ExtensionDispose
+  readonly emitEvent: (event: ChannelEventInput) => Promise<boolean>
   readonly submitTrigger: (trigger: ExternalTriggerInput) => Promise<boolean>
   readonly onTurnCommitted: (listener: TurnCommittedListener) => ExtensionDispose
   readonly getCharacterPreset: (characterId: CharacterId) => Promise<CharacterPreset>

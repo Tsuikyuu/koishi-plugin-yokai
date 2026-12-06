@@ -1,16 +1,22 @@
 import { Effect, Layer } from "effect"
+import { channelIdOf, type ChannelId } from "../channels/channel"
 import type { CharacterId } from "../characters/character"
 import {
   BuiltInActionNames,
+  BuiltInHistoryTags,
   BuiltInToolNames,
   type ExtensionAction,
   type ExtensionContextBlock,
   type ExtensionContextProvider,
+  type ExtensionEventDeclaration,
   type ExtensionScope,
   type ExtensionTool,
+  type RecordedChannelEvent,
   type TurnCommittedListener,
 } from "./extension"
 import { ExtensionRegistry } from "./registry"
+
+export const MaxChannelEvents = 50
 
 interface ScopedEntry<T> {
   readonly scope: ExtensionScope | undefined
@@ -32,6 +38,8 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
   let nextId = 1
   const toolEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionTool>>>()
   const actionEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionAction>>>()
+  const eventEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionEventDeclaration>>>()
+  const eventsByChannel = new Map<ChannelId, ReadonlyArray<RecordedChannelEvent>>()
   const contextEntries = new Map<number, ScopedEntry<ExtensionContextProvider>>()
   const turnListeners = new Map<number, TurnCommittedListener>()
 
@@ -99,6 +107,85 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
     }
   }
 
+  const registerEvents: ExtensionRegistry["Service"]["registerEvents"] = (events, scope) => {
+    const batchNames = new Set<string>()
+    for (const event of events) {
+      if (!XmlTagPattern.test(event.name)) {
+        throw new Error(`扩展事件标签名无效（仅允许小写字母、数字与连字符）：${event.name}`)
+      }
+      if (BuiltInHistoryTags.has(event.name)) {
+        throw new Error(`扩展事件标签名与内置历史标签冲突：${event.name}`)
+      }
+      if (batchNames.has(event.name)) {
+        throw new Error(`同一批次包含重复扩展事件标签名：${event.name}`)
+      }
+      if (event.prompt.trim() === "") {
+        throw new Error(`扩展事件 <${event.name}> 必须提供非空说明`)
+      }
+      if (event.attributes !== undefined) {
+        const attrNames = new Set<string>()
+        for (const attr of event.attributes) {
+          if (attr === "time") {
+            throw new Error(`扩展事件 <${event.name}> 属性名不能使用保留字段 time`)
+          }
+          if (!XmlAttrPattern.test(attr)) {
+            throw new Error(`扩展事件 <${event.name}> 属性名无效：${attr}`)
+          }
+          if (attrNames.has(attr)) {
+            throw new Error(`扩展事件 <${event.name}> 属性名重复：${attr}`)
+          }
+          attrNames.add(attr)
+        }
+      }
+      batchNames.add(event.name)
+      for (const existing of eventEntries.values()) {
+        if (!scopesOverlap(existing.scope, scope)) continue
+        if (existing.value.some((item) => item.name === event.name)) {
+          throw new Error(`扩展事件标签名已注册：${event.name}`)
+        }
+      }
+    }
+    const id = nextId++
+    eventEntries.set(id, { scope, value: [...events] })
+    return () => {
+      eventEntries.delete(id)
+    }
+  }
+
+  const recordEvent: ExtensionRegistry["Service"]["recordEvent"] = (input) => {
+    let matched: ExtensionEventDeclaration | undefined
+    for (const entry of eventEntries.values()) {
+      matched = entry.value.find((item) => item.name === input.name)
+      if (matched !== undefined) break
+    }
+    if (matched === undefined) {
+      throw new Error(`未声明的扩展事件标签：<${input.name}>`)
+    }
+    const attrs = input.attributes ?? {}
+    for (const key of Object.keys(attrs)) {
+      if (key === "time") {
+        throw new Error(`扩展事件 <${input.name}> 属性不能覆盖保留字段 time`)
+      }
+      if (!XmlAttrPattern.test(key)) {
+        throw new Error(`扩展事件 <${input.name}> 包含无效属性名：${key}`)
+      }
+      if (matched.attributes !== undefined && !matched.attributes.includes(key)) {
+        throw new Error(`扩展事件 <${input.name}> 包含未声明属性：${key}`)
+      }
+    }
+    const recorded: RecordedChannelEvent = {
+      name: input.name,
+      attributes: { ...attrs },
+      text: (input.text ?? "").trim(),
+      time: input.time ?? Date.now(),
+    }
+    const channelId = channelIdOf(input.channel)
+    const current = eventsByChannel.get(channelId) ?? []
+    const next = [...current, recorded].sort((a, b) => a.time - b.time)
+    eventsByChannel.set(channelId, next.length > MaxChannelEvents ? next.slice(next.length - MaxChannelEvents) : next)
+    return recorded
+  }
+
   const registerContext: ExtensionRegistry["Service"]["registerContext"] = (provider, scope) => {
     const id = nextId++
     contextEntries.set(id, { scope, value: provider })
@@ -118,8 +205,10 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
   return ExtensionRegistry.of({
     registerTools,
     registerActions,
+    registerEvents,
     registerContext,
     onTurnCommitted,
+    recordEvent,
     listTools: (characterId) =>
       Effect.sync(() => {
         const result: ExtensionTool[] = []
@@ -135,6 +224,31 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
           if (matchesScope(entry.scope, characterId)) result.push(...entry.value)
         }
         return result
+      }),
+    listEvents: (characterId) =>
+      Effect.sync(() => {
+        const result: ExtensionEventDeclaration[] = []
+        for (const entry of eventEntries.values()) {
+          if (matchesScope(entry.scope, characterId)) result.push(...entry.value)
+        }
+        return result
+      }),
+    listChannelEvents: (channel, characterId, query) =>
+      Effect.sync(() => {
+        const allowedNames = new Set<string>()
+        for (const entry of eventEntries.values()) {
+          if (matchesScope(entry.scope, characterId)) {
+            for (const item of entry.value) allowedNames.add(item.name)
+          }
+        }
+        if (allowedNames.size === 0) return []
+        const events = eventsByChannel.get(channelIdOf(channel)) ?? []
+        return events.filter((item) => {
+          if (!allowedNames.has(item.name)) return false
+          if (query?.sinceTime !== undefined && item.time < query.sinceTime) return false
+          if (query?.untilTime !== undefined && item.time > query.untilTime) return false
+          return true
+        })
       }),
     collectContext: (query) =>
       Effect.gen(function* () {
