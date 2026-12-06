@@ -714,14 +714,33 @@ export const createKoishiHistory = (
     )
 
     // 与 Koishi 广播一致：由频道受理人选择机器人，再由插件过滤器决定是否参与。
-    const sessionFor: KoishiHistory["sessionFor"] = Effect.fn("KoishiHistory.sessionFor")(function* (key) {
+    const sessionFor: KoishiHistory["sessionFor"] = Effect.fn("KoishiHistory.sessionFor")(function* (key, options) {
       const channel = yield* Effect.tryPromise({
         try: () => ctx.database.getChannel(key.platform, key.channelId, ["assignee", "guildId"]),
         catch: () => new KoishiHistoryError({ operation: "session" }),
       }).pipe(Effect.uninterruptible, serialize)
-      const bot = yield* Effect.sync(() =>
+      let bot = yield* Effect.sync(() =>
         channel?.assignee ? ctx.bots[`${key.platform}:${channel.assignee}`] : undefined,
       )
+      if (!bot && options?.allowDirectInit === true) {
+        const candidates = yield* Effect.sync(() =>
+          ctx.bots.filter((item) => item.platform === key.platform && item.status === Universal.Status.ONLINE),
+        )
+        for (const candidate of candidates) {
+          const online = yield* readOnlineBot(candidate)
+          if (!online) continue
+          const probe = yield* createFilteredSession(candidate, (nowMs) => ({
+            type: "message",
+            timestamp: nowMs,
+            channel: { id: key.channelId, type: Universal.Channel.Type.DIRECT },
+            user: { id: online.selfId },
+          }))
+          if (probe !== undefined) {
+            bot = candidate
+            break
+          }
+        }
+      }
       if (!bot) return
       const onlineBot = yield* readOnlineBot(bot)
       if (onlineBot) {
@@ -751,7 +770,17 @@ export const createKoishiHistory = (
         },
         catch: () => new KoishiHistoryError({ operation: "session" }),
       }).pipe(Effect.uninterruptible, serialize)
-      if (!row) return
+      if (!row) {
+        if (options?.allowDirectInit === true && onlineBot) {
+          return yield* createFilteredSession(bot, (nowMs) => ({
+            type: "message",
+            timestamp: nowMs,
+            channel: { id: key.channelId, type: Universal.Channel.Type.DIRECT },
+            user: { id: onlineBot.selfId },
+          }))
+        }
+        return
+      }
       const referrer = yield* Effect.try({
         try: (): unknown => (row.referrer === null ? undefined : JSON.parse(row.referrer)),
         catch: () => new KoishiHistoryError({ operation: "session" }),

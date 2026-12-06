@@ -47,7 +47,11 @@ import { makeImageSupport, watchModelSchema } from "./model-schema"
 import { ModelGatewayDeepSeek } from "../models/deepseek/gateway"
 import { ModelGatewayOpenAI } from "../models/openai/gateway"
 import { ModelGatewayGemini } from "../models/gemini/gateway"
+import { ModelGateway } from "../models/gateway"
 import { ModelTraceStoreFile } from "../models/records/file-store"
+import { ExtensionRegistry } from "../extensions/registry"
+import { makeExtensionRegistry } from "../extensions/memory-registry"
+import { YokaiKoishiService } from "./yokai-service"
 
 const report = (cause: Cause.Cause<unknown>) =>
   Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(Cause.pretty(cause))
@@ -118,6 +122,8 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
       const triggerService = yield* ChannelTriggers.pipe(Effect.provideContext(triggers))
       const ambientLayer = yield* Layer.build(AmbientTriggersLive(config.ambient))
       const ambientService = yield* AmbientTriggers.pipe(Effect.provideContext(ambientLayer))
+      const extensionRegistry = makeExtensionRegistry()
+      const extensionLayer = Layer.succeed(ExtensionRegistry, extensionRegistry)
       const history = yield* createKoishiHistory(ctx, databaseGate.withPermit, media)
       const run = yield* FiberSet.makeRuntime()
 
@@ -135,6 +141,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
                 catalog(),
                 history.channelPlatform(session),
                 Layer.succeed(ChannelMediaStore, media),
+                extensionLayer,
               ),
             ),
           )
@@ -238,8 +245,74 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
                 Effect.annotateLogs({ channel: channelIdOf(payload), trigger: "schedule" }),
               )
             }),
+          runExternal: (job) =>
+            Effect.gen(function* () {
+              const session = yield* history.sessionFor(
+                job.channel,
+                job.autoBind === true ? { allowDirectInit: true } : undefined,
+              )
+              if (!session) return yield* Effect.logDebug("无法还原可发送的会话（无在线受理机器人或被过滤），跳过")
+              if (job.autoBind === true && session.isDirect) {
+                yield* Effect.tryPromise({
+                  try: () => session.getChannel(job.channel.channelId, ["assignee"]),
+                  catch: () => new ChannelStoreError({ operation: "attach" }),
+                }).pipe(Effect.uninterruptible, databaseGate.withPermit)
+              }
+              const result = yield* execute(session, (roleplay) => roleplay.external(job))
+              yield* Effect.logDebug(`回合完成（执行动作 ${result.actionsExecuted} 个）`)
+            }).pipe(
+              Effect.catchCause(report),
+              Effect.withLogSpan("turn"),
+              Effect.annotateLogs({ channel: channelIdOf(job.channel), trigger: "external" }),
+            ),
         },
         (effect) => Effect.sync(() => run(effect)),
+      )
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          ctx.plugin(YokaiKoishiService, {
+            registry: extensionRegistry,
+            submitTrigger: (trigger) =>
+              Effect.runPromise(
+                Fiber.await(
+                  run(
+                    coordinator.submitExternal({
+                      channel: trigger.channel,
+                      reason: trigger.reason,
+                      ...(trigger.source === undefined ? {} : { source: trigger.source }),
+                      time: trigger.time ?? Date.now(),
+                      ...(trigger.autoBind === undefined ? {} : { autoBind: trigger.autoBind }),
+                      presetId: trigger.presetId ?? config.characterId,
+                    }),
+                  ),
+                ),
+              ).then((exit) => {
+                if (Exit.isSuccess(exit)) return exit.value
+                throw Cause.squash(exit.cause)
+              }),
+            getCharacterPreset: (characterId) =>
+              Effect.runPromise(
+                Effect.flatMap(CharacterCatalog, (service) => service.get(characterId)).pipe(Effect.provide(catalog())),
+              ),
+            generateWithCharacter: (characterId, input) =>
+              Effect.runPromise(
+                Effect.gen(function* () {
+                  const characters = yield* CharacterCatalog
+                  yield* characters.get(characterId)
+                  const model = yield* modelLayer
+                  return yield* Effect.flatMap(ModelGateway, (gateway) => gateway.generate(input)).pipe(
+                    Effect.provide(model),
+                    Effect.provideContext(base),
+                  )
+                }).pipe(Effect.provide(catalog())),
+              ),
+          }),
+        ),
+        (fork) =>
+          Effect.sync(() => {
+            fork.dispose()
+          }),
       )
 
       // 由 Koishi 中间件调用：入站消息立即落库；命中角色回合时消费并终止中间件链，仅旁观入库时返回 false 放行给后续中间件。
