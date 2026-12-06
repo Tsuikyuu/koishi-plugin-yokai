@@ -19,7 +19,7 @@ import { ChannelRoleplayLive } from "../src/dialogue/execute"
 import { ChannelTriggersLive } from "../src/dialogue/next-reply/track-triggers"
 import { decodeChannelResponse } from "../src/dialogue/response/parse-xml"
 import type { ExtensionAction, ExtensionTool, TurnCommittedEvent } from "../src/extensions/extension"
-import { makeExtensionRegistry } from "../src/extensions/memory-registry"
+import { makeExtensionRegistry, MaxChannelEvents } from "../src/extensions/memory-registry"
 import { ExtensionRegistry } from "../src/extensions/registry"
 import { ModelGateway } from "../src/models/gateway"
 import type { ModelInput, ModelOutput } from "../src/models/model"
@@ -280,6 +280,31 @@ test("ChannelRoleplayLive wires dynamic tools, soft errors, generated image prev
         executedImages.push({ ref, quote, bytes })
       }),
     ])
+    registry.registerEvents([
+      {
+        name: "nudge",
+        attributes: ["from", "to"],
+        prompt: `<nudge time="..." from="发起者ID" to="目标ID">...</nudge>：群聊或私聊中的戳一戳互动`,
+      },
+      {
+        name: "reaction",
+        attributes: ["message_id", "user", "emoji"],
+        prompt: `<reaction time="..." message_id="消息ID" user="用户ID" emoji="表情" />：群友给消息贴了表情`,
+      },
+    ])
+    registry.recordEvent({
+      channel: channelKey,
+      name: "nudge",
+      attributes: { from: userId, to: botId },
+      text: "群友甲 拍了拍 测试角色",
+      time: 1_699_999_999_500,
+    })
+    registry.recordEvent({
+      channel: channelKey,
+      name: "reaction",
+      attributes: { message_id: "m0", user: userId, emoji: "👍" },
+      time: 1_699_999_999_600,
+    })
     registry.registerContext(() => [{ title: "技能目录", content: "<skills><skill id=\"chart\">画图</skill></skills>" }])
     registry.onTurnCommitted((event) => {
       committedEvents.push(event)
@@ -315,7 +340,20 @@ test("ChannelRoleplayLive wires dynamic tools, soft errors, generated image prev
         { id: botId, name: "测试角色" },
         { id: userId, name: "群友甲" },
       ],
-      messages: [],
+      messages: [
+        Schema.decodeSync(Message)({
+          id: "m0",
+          sender: userId,
+          time: 1_699_999_999_000,
+          parts: [{ type: "text", text: "在吗" }],
+        }),
+        Schema.decodeSync(Message)({
+          id: "m0_after",
+          sender: userId,
+          time: 1_699_999_999_800,
+          parts: [{ type: "text", text: "快看下" }],
+        }),
+      ],
       direct: false,
     }
 
@@ -392,6 +430,7 @@ test("ChannelRoleplayLive wires dynamic tools, soft errors, generated image prev
     assert.ok(systemMsg !== undefined && typeof systemMsg.content === "string")
     assert.ok(!systemMsg.content.includes("<skills>"))
     assert.ok(!systemMsg.content.includes("<available-actions>"))
+    assert.ok(!systemMsg.content.includes("<available-events>"))
     const userText =
       userMsg === undefined
         ? ""
@@ -402,7 +441,14 @@ test("ChannelRoleplayLive wires dynamic tools, soft errors, generated image prev
               .map((part) => part.text)
               .join("\n")
     assert.ok(userText.includes("<available-actions>"))
+    assert.ok(userText.includes("<available-events>"))
     assert.ok(userText.includes("<skills>"))
+    // Channel events render as custom tags interleaved chronologically between m0 and m0_after inside <history>
+    const m0Idx = userText.indexOf(`id="m0"`)
+    const nudgeIdx = userText.indexOf(`<nudge time="1699999999500" from="u1" to="bot">群友甲 拍了拍 测试角色</nudge>`)
+    const reactionIdx = userText.indexOf(`<reaction time="1699999999600" message_id="m0" user="u1" emoji="👍" />`)
+    const m0AfterIdx = userText.indexOf(`id="m0_after"`)
+    assert.ok(m0Idx > 0 && nudgeIdx > m0Idx && reactionIdx > nudgeIdx && m0AfterIdx > reactionIdx)
 
     // Second model call received soft error from flaky-tool AND multimodal gen_1 preview message
     const secondInput = receivedInputs[1]
@@ -541,6 +587,10 @@ test("YokaiKoishiService exposes ctx.yokai and auto-disposes registrations when 
     const defaultId = Schema.decodeSync(CharacterId)("default")
     ctx.plugin(YokaiKoishiService, {
       registry,
+      emitEvent: async (event) => {
+        registry.recordEvent(event)
+        return true
+      },
       submitTrigger: async () => true,
       getCharacterPreset: async () => samplePreset,
       generateWithCharacter: async () => ({ text: "ok" }),
@@ -550,6 +600,7 @@ test("YokaiKoishiService exposes ctx.yokai and auto-disposes registrations when 
       inject: ["yokai"],
       apply: (child) => {
         child.yokai.registerActions([imageActionSpec()])
+        child.yokai.registerEvents([{ name: "nudge", prompt: "<nudge />：戳一戳互动" }])
         child.yokai.registerTools([
           {
             definition: { name: "ping", description: "ping", parameters: { type: "object" } },
@@ -560,13 +611,64 @@ test("YokaiKoishiService exposes ctx.yokai and auto-disposes registrations when 
     })
 
     assert.equal((await Effect.runPromise(registry.listActions(defaultId))).length, 1)
+    assert.equal((await Effect.runPromise(registry.listEvents(defaultId))).length, 1)
     assert.equal((await Effect.runPromise(registry.listTools(defaultId))).length, 1)
+
+    await ctx.yokai.emitEvent({
+      channel: { platform: "milky", channelId: "12345" },
+      name: "nudge",
+      text: "有人拍了拍你",
+      time: 1000,
+    })
+    assert.equal(
+      (await Effect.runPromise(registry.listChannelEvents({ platform: "milky", channelId: "12345" }, defaultId))).length,
+      1,
+    )
 
     await fork.dispose()
 
     assert.equal((await Effect.runPromise(registry.listActions(defaultId))).length, 0)
+    assert.equal((await Effect.runPromise(registry.listEvents(defaultId))).length, 0)
     assert.equal((await Effect.runPromise(registry.listTools(defaultId))).length, 0)
+    assert.equal(
+      (await Effect.runPromise(registry.listChannelEvents({ platform: "milky", channelId: "12345" }, defaultId))).length,
+      0,
+    )
   } finally {
     await ctx.stop()
   }
+})
+
+test("ExtensionRegistry.registerEvents validates custom tag declarations, rejects undeclared events/attributes, and bounds per-channel window", async () => {
+  const registry = makeExtensionRegistry()
+  const defaultId = Schema.decodeSync(CharacterId)("default")
+  const channel: ChannelKey = { platform: "milky", channelId: "999" }
+
+  assert.throws(() => registry.registerEvents([{ name: "BadTag", prompt: "x" }]), /无效/)
+  assert.throws(() => registry.registerEvents([{ name: "message", prompt: "x" }]), /冲突/)
+  assert.throws(() => registry.registerEvents([{ name: "nudge", attributes: ["time"], prompt: "x" }]), /保留字段/)
+  assert.throws(() => registry.registerEvents([{ name: "nudge", prompt: "   " }]), /非空说明/)
+  assert.throws(() => registry.recordEvent({ channel, name: "nudge", text: "hi" }), /未声明/)
+
+  const dispose = registry.registerEvents([{ name: "nudge", attributes: ["from", "to"], prompt: "<nudge />：戳一戳" }])
+  assert.throws(() => registry.registerEvents([{ name: "nudge", prompt: "dup" }]), /已注册/)
+  assert.throws(
+    () => registry.recordEvent({ channel, name: "nudge", attributes: { extra: "1" }, text: "hi" }),
+    /未声明属性/,
+  )
+  assert.throws(
+    () => registry.recordEvent({ channel, name: "nudge", attributes: { time: "1" }, text: "hi" }),
+    /保留字段/,
+  )
+
+  for (let i = 0; i < MaxChannelEvents + 5; i++) {
+    registry.recordEvent({ channel, name: "nudge", attributes: { from: "u1" }, text: `nudge-${i}`, time: 1000 + i })
+  }
+  const events = await Effect.runPromise(registry.listChannelEvents(channel, defaultId))
+  assert.equal(events.length, MaxChannelEvents)
+  assert.equal(events[0]?.text, "nudge-5")
+  assert.equal(events.at(-1)?.text, `nudge-${MaxChannelEvents + 4}`)
+
+  dispose()
+  assert.equal((await Effect.runPromise(registry.listChannelEvents(channel, defaultId))).length, 0)
 })
