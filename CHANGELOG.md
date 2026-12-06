@@ -11,6 +11,7 @@
   - 新增垂直模块 `src/extensions/`（`extension.ts`、`registry.ts`、`memory-registry.ts`）与 `YokaiKoishiService`，通过 Koishi Service `ctx.yokai` 向外部插件暴露 `registerTools`、`registerActions`、`registerContext`、`submitTrigger`、`onTurnCommitted`、`getCharacterPreset` 与 `generateWithCharacter`（子插件卸载时自动清理其注册项）。
   - **动态工具与多模态产出图预览**：`tool-loop.ts` 合并已注册扩展工具、注入真实 `ToolCallContext`（含按需读取本轮入站图片的 `readInboundImage`）、将扩展工具异常或参数错误收敛为 `ok: false` 软错误回执不中断当轮回复，并为工具返回的 `images` 分配 `gen_*` 引用、在支持视觉输入时自动追加 `<attachment ref="gen_x" source="tool" />` 多模态预览消息。
   - **声明式 `<actions>` 动作扩展**：在 `response.ts`、`parse-xml.ts`、`build-context.ts` 与 `execute.ts` 中新增 `CustomAction` 管线，支持外部插件声明新的 XML 动作标签、必填/可选属性与正文约束、动态 User Prompt 用法说明（保持 System Prompt 与 L0 协议静态不变）、提交前干跑校验（`validate`）与提交后按序执行（`execute`，支持 `outbound` 拟人停顿与 `spoke` 统计）。
+  - **声明式频道事件扩展（`registerEvents` / `emitEvent`）**：支持外部插件声明自定义历史事件 XML 标签、属性与说明（禁止占用内置 `<message>` 与保留属性 `time`），并将上报的事件按时间戳穿插渲染至 `<history>` 时间线中，同时按需触发外部唤醒，并在 User Prompt 注入 `<available-events>` 说明。
   - **外部事件唤醒与回合提交订阅**：在 `channel-coordinator.ts` 新增带单频道队列上限的 `submitExternal` 通道（支持私聊首次自动建档绑定），并在回合正式提交后通过 `onTurnCommitted` 广播回合与工具调用摘要。
 
 ### 修复与改进
