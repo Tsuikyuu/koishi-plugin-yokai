@@ -1,0 +1,149 @@
+import type { ChannelKey } from "../channels/channel"
+import type { CharacterId } from "../characters/character"
+import type { CharacterPreset } from "../characters/preset"
+import type { ImageMimeType } from "../media/image"
+import type { ModelInput, ModelOutput, ModelTool } from "../models/model"
+
+export type ExtensionDispose = () => void
+
+export type ExtensionTriggerType = "message" | "schedule" | "next-reply" | "ambient" | "external"
+
+export const BuiltInToolNames: ReadonlySet<string> = new Set(["notebook-query", "wake-up"])
+
+export const BuiltInActionNames: ReadonlySet<string> = new Set([
+  "message",
+  "sticker",
+  "sticker-save",
+  "sticker-update",
+  "sticker-delete",
+  "note-add",
+  "routine",
+  "next-reply",
+])
+
+export interface ExtensionScope {
+  readonly characterId?: CharacterId
+}
+
+export interface InboundImage {
+  readonly ref: string
+  readonly sha256: string
+  readonly mimeType: ImageMimeType
+  readonly byteLength: number
+  readonly bytes: Uint8Array
+}
+
+export interface GeneratedImage {
+  readonly mimeType: ImageMimeType
+  readonly bytes: Uint8Array
+  readonly sha256?: string
+}
+
+export interface ToolCallContext {
+  readonly characterId: CharacterId
+  readonly channel: ChannelKey
+  readonly direct: boolean
+  readonly triggerType: ExtensionTriggerType
+  readonly readInboundImage: (ref: string) => InboundImage | undefined
+}
+
+export interface ToolCallOutput {
+  readonly ok: boolean
+  readonly content: string
+  readonly images?: ReadonlyArray<GeneratedImage>
+}
+
+export interface ExtensionTool {
+  readonly definition: ModelTool
+  readonly write?: boolean
+  readonly execute: (args: unknown, context: ToolCallContext) => Promise<ToolCallOutput> | ToolCallOutput
+}
+
+export type ActionBodyMode = "empty" | "text" | "optional-text"
+
+export interface ParsedCustomAction {
+  readonly type: "custom"
+  readonly name: string
+  readonly attributes: Readonly<Record<string, string>>
+  readonly text: string
+}
+
+export interface ActionValidationContext {
+  readonly characterId: CharacterId
+  readonly channel: ChannelKey
+  readonly direct: boolean
+  readonly messageIds: ReadonlySet<string>
+  readonly participantIds: ReadonlySet<string>
+  readonly readAttachment: (ref: string) => InboundImage | undefined
+}
+
+export interface ActionExecutionContext extends ActionValidationContext {}
+
+export interface ExtensionAction {
+  readonly name: string
+  readonly requiredAttributes?: ReadonlyArray<string>
+  readonly optionalAttributes?: ReadonlyArray<string>
+  readonly body?: ActionBodyMode
+  readonly prompt: string
+  readonly outbound?: boolean
+  readonly validate?: (action: ParsedCustomAction, context: ActionValidationContext) => string | undefined
+  readonly execute: (action: ParsedCustomAction, context: ActionExecutionContext) => Promise<void> | void
+}
+
+export interface ExtensionContextQuery {
+  readonly characterId: CharacterId
+  readonly channel: ChannelKey
+  readonly direct: boolean
+}
+
+export interface ExtensionContextBlock {
+  readonly title?: string
+  readonly content: string
+}
+
+export type ExtensionContextProvider = (
+  query: ExtensionContextQuery,
+) => Promise<ReadonlyArray<ExtensionContextBlock>> | ReadonlyArray<ExtensionContextBlock>
+
+export interface ExternalTriggerInput {
+  readonly channel: ChannelKey
+  readonly reason: string
+  readonly source?: string
+  readonly time?: number
+  readonly autoBind?: boolean
+  readonly presetId?: CharacterId
+}
+
+export interface ExtensionToolCallRecord {
+  readonly name: string
+  readonly ok: boolean
+  readonly content: string
+}
+
+export interface TurnCommittedEvent {
+  readonly characterId: CharacterId
+  readonly channel: ChannelKey
+  readonly direct: boolean
+  readonly triggerType: ExtensionTriggerType
+  readonly actionsExecuted: number
+  readonly spoke: boolean
+  readonly toolCalls: ReadonlyArray<ExtensionToolCallRecord>
+}
+
+export type TurnCommittedListener = (event: TurnCommittedEvent) => Promise<void> | void
+
+export interface YokaiService {
+  readonly registerTools: (tools: ReadonlyArray<ExtensionTool>, scope?: ExtensionScope) => ExtensionDispose
+  readonly registerActions: (actions: ReadonlyArray<ExtensionAction>, scope?: ExtensionScope) => ExtensionDispose
+  readonly registerContext: (provider: ExtensionContextProvider, scope?: ExtensionScope) => ExtensionDispose
+  readonly submitTrigger: (trigger: ExternalTriggerInput) => Promise<boolean>
+  readonly onTurnCommitted: (listener: TurnCommittedListener) => ExtensionDispose
+  readonly getCharacterPreset: (characterId: CharacterId) => Promise<CharacterPreset>
+  readonly generateWithCharacter: (characterId: CharacterId, input: ModelInput) => Promise<ModelOutput>
+}
+
+declare module "koishi" {
+  interface Context {
+    yokai: YokaiService
+  }
+}
