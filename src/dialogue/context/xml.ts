@@ -1,4 +1,5 @@
 import type { Message } from "../../channels/message"
+import type { RecordedChannelEvent } from "../../extensions/extension"
 
 export interface KnownStickerView {
   readonly id: string
@@ -58,6 +59,16 @@ export const messageXml = (
   return `<message id="${escapeXml(message.id)}" sender="${escapeXml(message.sender)}" time="${message.time}"${
     message.quote === undefined ? "" : ` quote="${escapeXml(message.quote)}"`
   }>${content}</message>`
+}
+
+export const eventXml = (event: RecordedChannelEvent) => {
+  const attrs = [
+    `time="${event.time}"`,
+    ...Object.entries(event.attributes).map(([key, value]) => `${key}="${escapeXml(value)}"`),
+  ].join(" ")
+  return event.text === ""
+    ? `<${event.name} ${attrs} />`
+    : `<${event.name} ${attrs}>${escapeXml(event.text)}</${event.name}>`
 }
 
 export const localTime = (time: number, timezone: string) =>

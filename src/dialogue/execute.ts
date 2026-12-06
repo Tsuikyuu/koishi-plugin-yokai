@@ -131,6 +131,9 @@ export const ChannelRoleplayLive = (
         const customActions = Option.isSome(extensions)
           ? yield* extensions.value.listActions(channel.presetId)
           : []
+        const customEvents = Option.isSome(extensions)
+          ? yield* extensions.value.listEvents(channel.presetId)
+          : []
         const extraContext = Option.isSome(extensions)
           ? yield* extensions.value.collectContext({
               characterId: channel.presetId,
@@ -139,6 +142,18 @@ export const ChannelRoleplayLive = (
             })
           : []
         const now = yield* DateTime.nowAsDate
+        const eventUpperTime =
+          trigger.type === "message"
+            ? Math.max(...trigger.messages.map((message) => message.time), now.getTime())
+            : trigger.time
+        const eventLowerTime = history.messages[0]?.time
+        const channelEvents =
+          Option.isSome(extensions) && customEvents.length > 0
+            ? yield* extensions.value.listChannelEvents(channelKey, channel.presetId, {
+                ...(eventLowerTime === undefined ? {} : { sinceTime: eventLowerTime }),
+                untilTime: eventUpperTime,
+              })
+            : []
         const context = yield* Effect.try({
           try: () =>
             buildChannelContext({
@@ -154,6 +169,8 @@ export const ChannelRoleplayLive = (
               attachments,
               ...(webAccess ? { webAccess: true } : {}),
               ...(customActions.length > 0 ? { customActions } : {}),
+              ...(customEvents.length > 0 ? { customEvents } : {}),
+              ...(channelEvents.length > 0 ? { channelEvents } : {}),
               ...(extraContext.length > 0 ? { extraContext } : {}),
             }),
           catch: (error) => new InvalidReply({ reason: error instanceof Error ? error.message : "角色上下文组装失败" }),

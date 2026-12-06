@@ -1,6 +1,6 @@
 import { Redacted } from "effect"
 import type { ChannelContextBuilder } from "./context"
-import { element, escapeXml, localTime, messageXml, type KnownStickerView } from "./xml"
+import { element, escapeXml, eventXml, localTime, messageXml, type KnownStickerView } from "./xml"
 import { characterContext } from "../../characters/prompt"
 import { MaxCharacterStickers } from "../../characters/sticker"
 import { routineContext } from "./routine-context"
@@ -20,6 +20,8 @@ export const buildChannelContext: ChannelContextBuilder = ({
   attachments,
   webAccess,
   customActions,
+  customEvents,
+  channelEvents,
   extraContext,
 }) => {
   const state = channel.state
@@ -43,6 +45,24 @@ export const buildChannelContext: ChannelContextBuilder = ({
     ]),
   )
   const stickerLines = stickers.map((sticker) => `<sticker id="${escapeXml(sticker.id)}">${escapeXml(sticker.summary)}</sticker>`)
+  // 保持 history.messages 原有顺序不变，仅将外部互动事件按时间戳穿插进对应位置。
+  const historyLines: string[] = []
+  const pendingEvents = [...(channelEvents ?? [])].sort((left, right) => left.time - right.time)
+  let eventIndex = 0
+  for (const message of history.messages) {
+    while (eventIndex < pendingEvents.length) {
+      const event = pendingEvents[eventIndex]
+      if (event === undefined || event.time > message.time) break
+      historyLines.push(eventXml(event))
+      eventIndex++
+    }
+    historyLines.push(messageXml(message, refs, knownStickers))
+  }
+  while (eventIndex < pendingEvents.length) {
+    const event = pendingEvents[eventIndex]
+    if (event !== undefined) historyLines.push(eventXml(event))
+    eventIndex++
+  }
   const user = [
     "# 当前环境",
     `<environment>${element("channel_id", channel.channelId)}${element("platform", channel.platform)}` +
@@ -74,7 +94,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
       stickerLines.length === 0 ? "" : `\n${stickerLines.join("\n")}\n`
     }</stickers>`,
     "# 平台历史",
-    `<history>${history.messages.map((message) => messageXml(message, refs, knownStickers)).join("\n")}</history>`,
+    `<history>${historyLines.join("\n")}</history>`,
     ...(trigger.type === "message"
       ? [
           "# 本次触发消息",
@@ -100,6 +120,12 @@ export const buildChannelContext: ChannelContextBuilder = ({
       ? [
           "# 扩展动作",
           `<available-actions>\n${customActions.map((action) => `- ${action.prompt}`).join("\n")}\n</available-actions>`,
+        ]
+      : []),
+    ...(customEvents !== undefined && customEvents.length > 0
+      ? [
+          "# 扩展事件",
+          `<available-events>\n${customEvents.map((event) => `- ${event.prompt}`).join("\n")}\n</available-events>`,
         ]
       : []),
     ...(extraContext !== undefined && extraContext.length > 0

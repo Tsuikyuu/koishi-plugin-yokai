@@ -6,7 +6,12 @@ import type { ChannelTrigger } from "../trigger"
 import type { ModelInput } from "../../models/model"
 import type { Note } from "../../notebook/note"
 import type { ChannelHistory } from "../../channels/messaging"
-import type { ExtensionAction, ExtensionContextBlock } from "../../extensions/extension"
+import type {
+  ExtensionAction,
+  ExtensionContextBlock,
+  ExtensionEventDeclaration,
+  RecordedChannelEvent,
+} from "../../extensions/extension"
 import type { ImageAttachment } from "./attachments"
 
 export interface ChannelContextInput {
@@ -23,6 +28,8 @@ export interface ChannelContextInput {
   readonly attachments: ReadonlyArray<ImageAttachment>
   readonly webAccess?: boolean
   readonly customActions?: ReadonlyArray<ExtensionAction>
+  readonly customEvents?: ReadonlyArray<ExtensionEventDeclaration>
+  readonly channelEvents?: ReadonlyArray<RecordedChannelEvent>
   readonly extraContext?: ReadonlyArray<ExtensionContextBlock>
 }
 export type ChannelContextBuilder = (input: ChannelContextInput) => ModelInput
