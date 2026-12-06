@@ -463,7 +463,10 @@ export const ChannelRoleplayLive = (
                     name: execution.action.name,
                     detail: error instanceof Error ? error.message : String(error),
                   }),
-              })
+              }).pipe(
+                // 扩展动作执行失败（如外部权限不足或接口异常）只记后台警告，不中断当轮后续消息发送与状态保存。
+                Effect.catch((error) => Effect.logWarning(`${error.message}，已跳过该扩展动作并继续执行后续动作`)),
+              )
               break
           }
           yield* actionEffect.pipe(

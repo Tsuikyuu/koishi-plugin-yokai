@@ -516,6 +516,53 @@ test("ChannelRoleplayLive wires dynamic tools, soft errors, generated image prev
       /不存在/,
     )
     assert.equal(sentActions.length, sentBeforeInvalid)
+
+    // Runtime failure inside a custom action is isolated and does not block subsequent <message> delivery
+    const sentBeforeFailingCustom = sentActions.length
+    registry.registerActions([
+      {
+        name: "failing-op",
+        prompt: `<failing-op />：测试运行期失败的扩展动作`,
+        execute: () => {
+          throw new Error("permission denied")
+        },
+      },
+    ])
+    const failingCustomModel = Layer.succeed(
+      ModelGateway,
+      ModelGateway.of({
+        capabilities: { imageInput: true },
+        generate: () =>
+          Effect.succeed<ModelOutput>({
+            text: `<response><think>试一下</think><actions><failing-op /><message>后面的消息仍正常发出</message></actions></response>`,
+          }),
+      }),
+    )
+    const failingCustomLayer = ChannelRoleplayLive("Asia/Shanghai", undefined).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          databaseLayer(ctx.database, serialize),
+          CharacterCatalogStatic([samplePreset]),
+          ChannelTriggersLive,
+          failingCustomModel,
+          mockPlatform,
+          mockMedia,
+          mockStickers,
+          Layer.succeed(ExtensionRegistry, registry),
+        ),
+      ),
+    )
+    const isolatedResult = await Effect.runPromise(
+      Effect.flatMap(ChannelRoleplay, (roleplay) =>
+        roleplay.external({
+          channel: channelKey,
+          reason: "测试扩展动作隔离",
+          time: 1_700_000_002_000,
+        }),
+      ).pipe(Effect.provide(failingCustomLayer)),
+    )
+    assert.equal(isolatedResult.spoke, true)
+    assert.equal(sentActions.length, sentBeforeFailingCustom + 1)
   } finally {
     await ctx.stop()
   }
