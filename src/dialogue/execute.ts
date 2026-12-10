@@ -134,6 +134,9 @@ export const ChannelRoleplayLive = (
         const customEvents = Option.isSome(extensions)
           ? yield* extensions.value.listEvents(channel.presetId)
           : []
+        const customElements = Option.isSome(extensions)
+          ? yield* extensions.value.listElements(channel.presetId)
+          : []
         const extraContext = Option.isSome(extensions)
           ? yield* extensions.value.collectContext({
               characterId: channel.presetId,
@@ -170,6 +173,7 @@ export const ChannelRoleplayLive = (
               ...(webAccess ? { webAccess: true } : {}),
               ...(customActions.length > 0 ? { customActions } : {}),
               ...(customEvents.length > 0 ? { customEvents } : {}),
+              ...(customElements.length > 0 ? { customElements } : {}),
               ...(channelEvents.length > 0 ? { channelEvents } : {}),
               ...(extraContext.length > 0 ? { extraContext } : {}),
             }),

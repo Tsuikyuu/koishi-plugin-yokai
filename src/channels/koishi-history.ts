@@ -1,6 +1,6 @@
 import { DateTime, Effect, Layer, Ref, Result, Schema, Semaphore } from "effect"
 import { h, Universal, type Context, type Session } from "koishi"
-import { Message, Participant, ParticipantId, messageText, type MessagePart } from "./message"
+import { Message, Participant, ParticipantId, messageText, type CustomPart, type MessagePart } from "./message"
 import { cleanHttpUrl, parseShareElement } from "./share-card"
 import { channelIdOf, type ChannelId, type ChannelKey } from "./channel"
 import { type ChannelOutboundAction } from "./message-action"
@@ -62,8 +62,28 @@ export const encodeAction = (action: ChannelOutboundAction): h.Fragment => [
     : action.parts.map((part) => (part.type === "text" ? h.text(part.text) : h.at(part.user)))),
 ]
 
+export interface CustomElementParseContext {
+  readonly platform: string
+  readonly channelId: string
+  readonly rawEvent?: unknown
+}
+
+export type CustomElementParser = (
+  element: h,
+  context: CustomElementParseContext,
+) => CustomPart | undefined
+
+interface ActiveCustomElementParser {
+  readonly context: CustomElementParseContext
+  readonly parse: CustomElementParser
+}
+
 // 把 Koishi 消息元素解析为有序片段；图片立即落盘并只保留元数据。
-const contentParts = (media: ChannelMediaStore["Service"], elements: readonly h[]) =>
+const contentParts = (
+  media: ChannelMediaStore["Service"],
+  elements: readonly h[],
+  custom?: ActiveCustomElementParser,
+) =>
   Effect.gen(function* () {
     const parts: MessagePart[] = []
     // 单条消息最多处理固定数量的图片；先占位，再并发落盘，保持原有顺序。
@@ -113,6 +133,13 @@ const contentParts = (media: ChannelMediaStore["Service"], elements: readonly h[
                 else if (!label.includes(href)) parts.push({ type: "text", text: ` (${href})` })
               }
               return
+            }
+            if (custom !== undefined) {
+              const parsed = custom.parse(element, custom.context)
+              if (parsed !== undefined) {
+                parts.push(parsed)
+                return
+              }
             }
             const shared = parseShareElement(element)
             if (shared !== undefined) {
@@ -282,6 +309,7 @@ export const createKoishiHistory = (
   ctx: Context,
   serialize: Semaphore.Semaphore["withPermit"],
   media: ChannelMediaStore["Service"],
+  parseCustomElement?: CustomElementParser,
 ): Effect.Effect<KoishiHistory> =>
   Effect.gen(function* () {
     const syncStates = yield* Ref.make<ReadonlyMap<ChannelId, ChannelSyncEntry>>(new Map())
@@ -490,7 +518,11 @@ export const createKoishiHistory = (
               continue
             }
             const elements = item.elements ?? h.parse(item.content ?? "")
-            const parts = yield* contentParts(media, elements)
+            const customParser =
+              parseCustomElement === undefined
+                ? undefined
+                : { context: { platform: key.platform, channelId: key.channelId }, parse: parseCustomElement }
+            const parts = yield* contentParts(media, elements, customParser)
             if (isBlank(parts)) continue
             const quoteRaw = quoteOf(item, elements)
             const decodedMessage = yield* Effect.result(
@@ -639,7 +671,18 @@ export const createKoishiHistory = (
           yield* Ref.update(pendingRealtime, (current) => new Set([...current, realtimeTag]))
         }
         return yield* Effect.gen(function* () {
-          const parts = yield* contentParts(media, sessionElements(session))
+          const customParser =
+            parseCustomElement === undefined || key === undefined
+              ? undefined
+              : {
+                  context: {
+                    platform: key.platform,
+                    channelId: key.channelId,
+                    ...(session.event._data !== undefined ? { rawEvent: session.event._data } : {}),
+                  },
+                  parse: parseCustomElement,
+                }
+          const parts = yield* contentParts(media, sessionElements(session), customParser)
           if (isBlank(parts)) {
             yield* Effect.logDebug("消息无可识别内容，不写入历史")
             return

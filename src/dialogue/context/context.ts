@@ -9,6 +9,7 @@ import type { ChannelHistory } from "../../channels/messaging"
 import type {
   ExtensionAction,
   ExtensionContextBlock,
+  ExtensionElement,
   ExtensionEventDeclaration,
   RecordedChannelEvent,
 } from "../../extensions/extension"
@@ -29,6 +30,7 @@ export interface ChannelContextInput {
   readonly webAccess?: boolean
   readonly customActions?: ReadonlyArray<ExtensionAction>
   readonly customEvents?: ReadonlyArray<ExtensionEventDeclaration>
+  readonly customElements?: ReadonlyArray<ExtensionElement>
   readonly channelEvents?: ReadonlyArray<RecordedChannelEvent>
   readonly extraContext?: ReadonlyArray<ExtensionContextBlock>
 }

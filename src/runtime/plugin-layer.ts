@@ -124,7 +124,9 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
       const ambientService = yield* AmbientTriggers.pipe(Effect.provideContext(ambientLayer))
       const extensionRegistry = makeExtensionRegistry()
       const extensionLayer = Layer.succeed(ExtensionRegistry, extensionRegistry)
-      const history = yield* createKoishiHistory(ctx, databaseGate.withPermit, media)
+      const history = yield* createKoishiHistory(ctx, databaseGate.withPermit, media, (element, parseCtx) =>
+        extensionRegistry.parseElement(element, parseCtx),
+      )
       const run = yield* FiberSet.makeRuntime()
 
       // 每轮创建当前模型与角色目录快照，文件预设每轮重新读取。

@@ -21,6 +21,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
   webAccess,
   customActions,
   customEvents,
+  customElements,
   channelEvents,
   extraContext,
 }) => {
@@ -126,6 +127,12 @@ export const buildChannelContext: ChannelContextBuilder = ({
       ? [
           "# 扩展事件",
           `<available-events>\n${customEvents.map((event) => `- ${event.prompt}`).join("\n")}\n</available-events>`,
+        ]
+      : []),
+    ...(customElements !== undefined && customElements.length > 0
+      ? [
+          "# 扩展消息元素",
+          `<available-elements>\n${customElements.map((item) => `- ${item.prompt}`).join("\n")}\n</available-elements>`,
         ]
       : []),
     ...(extraContext !== undefined && extraContext.length > 0
