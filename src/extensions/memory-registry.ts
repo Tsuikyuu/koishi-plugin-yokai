@@ -1,16 +1,20 @@
 import { Effect, Layer } from "effect"
 import { channelIdOf, type ChannelId } from "../channels/channel"
+import type { CustomPart } from "../channels/message"
 import type { CharacterId } from "../characters/character"
 import {
   BuiltInActionNames,
   BuiltInHistoryTags,
+  BuiltInMessageTags,
   BuiltInToolNames,
   type ExtensionAction,
   type ExtensionContextBlock,
   type ExtensionContextProvider,
+  type ExtensionElement,
   type ExtensionEventDeclaration,
   type ExtensionScope,
   type ExtensionTool,
+  type ParsedCustomElement,
   type RecordedChannelEvent,
   type TurnCommittedListener,
 } from "./extension"
@@ -39,6 +43,7 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
   const toolEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionTool>>>()
   const actionEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionAction>>>()
   const eventEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionEventDeclaration>>>()
+  const elementEntries = new Map<number, ScopedEntry<ReadonlyArray<ExtensionElement>>>()
   const eventsByChannel = new Map<ChannelId, ReadonlyArray<RecordedChannelEvent>>()
   const contextEntries = new Map<number, ScopedEntry<ExtensionContextProvider>>()
   const turnListeners = new Map<number, TurnCommittedListener>()
@@ -152,6 +157,97 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
     }
   }
 
+  const registerElements: ExtensionRegistry["Service"]["registerElements"] = (elements, scope) => {
+    const batchNames = new Set<string>()
+    for (const item of elements) {
+      if (!XmlTagPattern.test(item.name)) {
+        throw new Error(`扩展消息元素标签名无效（仅允许小写字母、数字与连字符）：${item.name}`)
+      }
+      if (BuiltInMessageTags.has(item.name)) {
+        throw new Error(`扩展消息元素标签名与内置消息标签冲突：${item.name}`)
+      }
+      if (batchNames.has(item.name)) {
+        throw new Error(`同一批次包含重复扩展消息元素标签名：${item.name}`)
+      }
+      if (item.prompt.trim() === "") {
+        throw new Error(`扩展消息元素 <${item.name}> 必须提供非空说明`)
+      }
+      if (item.platform !== undefined && item.platform.trim() === "") {
+        throw new Error(`扩展消息元素 <${item.name}> 的 platform 不能为空字符串`)
+      }
+      if (item.matchTypes !== undefined) {
+        if (item.matchTypes.length === 0 || item.matchTypes.some((type) => type.trim() === "")) {
+          throw new Error(`扩展消息元素 <${item.name}> 的 matchTypes 必须为非空元素类型列表`)
+        }
+      }
+      if (item.attributes !== undefined) {
+        const attrNames = new Set<string>()
+        for (const attr of item.attributes) {
+          if (!XmlAttrPattern.test(attr)) {
+            throw new Error(`扩展消息元素 <${item.name}> 属性名无效：${attr}`)
+          }
+          if (attrNames.has(attr)) {
+            throw new Error(`扩展消息元素 <${item.name}> 属性名重复：${attr}`)
+          }
+          attrNames.add(attr)
+        }
+      }
+      batchNames.add(item.name)
+      for (const existing of elementEntries.values()) {
+        if (!scopesOverlap(existing.scope, scope)) continue
+        if (existing.value.some((registered) => registered.name === item.name)) {
+          throw new Error(`扩展消息元素标签名已注册：${item.name}`)
+        }
+      }
+    }
+    const id = nextId++
+    elementEntries.set(id, { scope, value: [...elements] })
+    return () => {
+      elementEntries.delete(id)
+    }
+  }
+
+  const normalizeParsedElement = (spec: ExtensionElement, parsed: ParsedCustomElement): CustomPart | undefined => {
+    let normalizedAttrs: Record<string, string> | undefined
+    if (parsed.attributes !== undefined) {
+      const entries = Object.entries(parsed.attributes)
+      for (const [key, value] of entries) {
+        if (!XmlAttrPattern.test(key) || typeof value !== "string") return undefined
+        if (spec.attributes !== undefined && !spec.attributes.includes(key)) return undefined
+      }
+      if (entries.length > 0) {
+        normalizedAttrs = Object.fromEntries(entries)
+      }
+    }
+    const normalizedText =
+      typeof parsed.text === "string" ? parsed.text.replace(/\r\n?/g, "\n").trim() : ""
+    return {
+      type: "custom",
+      name: spec.name,
+      ...(normalizedAttrs !== undefined ? { attributes: normalizedAttrs } : {}),
+      ...(normalizedText !== "" ? { text: normalizedText } : {}),
+    }
+  }
+
+  const parseElement: ExtensionRegistry["Service"]["parseElement"] = (element, context) => {
+    for (const entry of elementEntries.values()) {
+      for (const spec of entry.value) {
+        if (spec.platform !== undefined && spec.platform !== context.platform) continue
+        if (spec.matchTypes !== undefined && !spec.matchTypes.includes(element.type)) continue
+        let parsed: ParsedCustomElement | undefined
+        try {
+          parsed = spec.parse(element, context)
+        } catch {
+          continue
+        }
+        if (parsed === undefined) continue
+        const validated = normalizeParsedElement(spec, parsed)
+        if (validated !== undefined) return validated
+      }
+    }
+    return undefined
+  }
+
   const recordEvent: ExtensionRegistry["Service"]["recordEvent"] = (input) => {
     let matched: ExtensionEventDeclaration | undefined
     for (const entry of eventEntries.values()) {
@@ -206,9 +302,11 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
     registerTools,
     registerActions,
     registerEvents,
+    registerElements,
     registerContext,
     onTurnCommitted,
     recordEvent,
+    parseElement,
     listTools: (characterId) =>
       Effect.sync(() => {
         const result: ExtensionTool[] = []
@@ -229,6 +327,14 @@ export const makeExtensionRegistry = (): ExtensionRegistry["Service"] => {
       Effect.sync(() => {
         const result: ExtensionEventDeclaration[] = []
         for (const entry of eventEntries.values()) {
+          if (matchesScope(entry.scope, characterId)) result.push(...entry.value)
+        }
+        return result
+      }),
+    listElements: (characterId) =>
+      Effect.sync(() => {
+        const result: ExtensionElement[] = []
+        for (const entry of elementEntries.values()) {
           if (matchesScope(entry.scope, characterId)) result.push(...entry.value)
         }
         return result

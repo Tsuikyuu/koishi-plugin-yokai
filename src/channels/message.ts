@@ -63,7 +63,21 @@ export const SharePart = Schema.Struct({
 )
 export type SharePart = typeof SharePart.Type
 
-export const MessagePart = Schema.Union([TextPart, MentionPart, ImagePart, SharePart])
+export const BuiltInMessagePartTags: ReadonlySet<string> = new Set(["text", "at", "image", "sticker", "share"])
+
+const XmlTagName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/))
+const XmlAttrName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]*$/))
+
+// 扩展注册的自定义消息子元素，以受校验的 XML 标签、属性与可选正文落库。
+export const CustomPart = Schema.Struct({
+  type: Schema.Literal("custom"),
+  name: XmlTagName,
+  attributes: Schema.optionalKey(Schema.Record(XmlAttrName, Schema.String)),
+  text: Schema.optionalKey(Schema.NonEmptyString),
+}).check(Schema.makeFilter((part) => !BuiltInMessagePartTags.has(part.name)))
+export type CustomPart = typeof CustomPart.Type
+
+export const MessagePart = Schema.Union([TextPart, MentionPart, ImagePart, SharePart, CustomPart])
 export type MessagePart = typeof MessagePart.Type
 
 // time 是 Unix 毫秒时间戳；展示时由上下文构造器格式化。
@@ -85,6 +99,16 @@ export const messageText = (message: Message): string =>
       if (part.type === "share") {
         const tag = part.source === undefined ? "[分享]" : `[分享｜${part.source}]`
         return [tag, part.title, part.summary, part.url].filter((item) => item !== undefined).join(" ")
+      }
+      if (part.type === "custom") {
+        const attrs =
+          part.attributes === undefined
+            ? []
+            : Object.entries(part.attributes)
+                .filter(([, value]) => value !== "")
+                .map(([key, value]) => `${key}=${value}`)
+        const head = attrs.length === 0 ? `[${part.name}]` : `[${part.name}｜${attrs.join(" ")}]`
+        return part.text === undefined ? head : `${head} ${part.text}`
       }
       return part.kind === "sticker" ? "[表情包]" : "[图片]"
     })

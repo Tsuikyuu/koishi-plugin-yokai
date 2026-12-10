@@ -1,4 +1,6 @@
+import type { h } from "koishi"
 import type { ChannelKey } from "../channels/channel"
+import { BuiltInMessagePartTags } from "../channels/message"
 import type { CharacterId } from "../characters/character"
 import type { CharacterPreset } from "../characters/preset"
 import type { ImageMimeType } from "../media/image"
@@ -22,6 +24,8 @@ export const BuiltInActionNames: ReadonlySet<string> = new Set([
 ])
 
 export const BuiltInHistoryTags: ReadonlySet<string> = new Set(["message"])
+
+export const BuiltInMessageTags: ReadonlySet<string> = BuiltInMessagePartTags
 
 export interface ExtensionScope {
   readonly characterId?: CharacterId
@@ -98,6 +102,26 @@ export interface ExtensionEventDeclaration {
   readonly prompt: string
 }
 
+export interface ElementParseContext {
+  readonly platform: string
+  readonly channelId: string
+  readonly rawEvent?: unknown
+}
+
+export interface ParsedCustomElement {
+  readonly attributes?: Readonly<Record<string, string>>
+  readonly text?: string
+}
+
+export interface ExtensionElement {
+  readonly name: string
+  readonly attributes?: ReadonlyArray<string>
+  readonly matchTypes?: ReadonlyArray<string>
+  readonly platform?: string
+  readonly prompt: string
+  readonly parse: (element: h, context: ElementParseContext) => ParsedCustomElement | undefined
+}
+
 export interface ChannelEventInput {
   readonly channel: ChannelKey
   readonly name: string
@@ -164,6 +188,10 @@ export interface YokaiService {
   readonly registerActions: (actions: ReadonlyArray<ExtensionAction>, scope?: ExtensionScope) => ExtensionDispose
   readonly registerEvents: (
     events: ReadonlyArray<ExtensionEventDeclaration>,
+    scope?: ExtensionScope,
+  ) => ExtensionDispose
+  readonly registerElements: (
+    elements: ReadonlyArray<ExtensionElement>,
     scope?: ExtensionScope,
   ) => ExtensionDispose
   readonly registerContext: (provider: ExtensionContextProvider, scope?: ExtensionScope) => ExtensionDispose

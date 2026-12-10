@@ -39,6 +39,15 @@ const signatureOf = (message: Message): string | undefined => {
       tokens.push(`i:${part.sha256}`)
     } else if (part.type === "share") {
       tokens.push(`s:${part.url ?? ""}:${part.title ?? ""}:${part.summary ?? ""}`)
+    } else if (part.type === "custom") {
+      const attrs =
+        part.attributes === undefined
+          ? ""
+          : Object.entries(part.attributes)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => `${k}=${v}`)
+              .join("&")
+      tokens.push(`c:${part.name}:${attrs}:${part.text ?? ""}`)
     }
   }
   return tokens.length === 0 ? undefined : tokens.join("|")

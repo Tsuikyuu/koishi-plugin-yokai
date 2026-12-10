@@ -44,6 +44,17 @@ export const messageXml = (
         ].join("")
         return part.summary === undefined ? `<share${attrs} />` : `<share${attrs}>${escapeXml(part.summary)}</share>`
       }
+      if (part.type === "custom") {
+        const attrs =
+          part.attributes === undefined
+            ? ""
+            : Object.entries(part.attributes)
+                .map(([key, value]) => ` ${key}="${escapeXml(value)}"`)
+                .join("")
+        return part.text === undefined
+          ? `<${part.name}${attrs} />`
+          : `<${part.name}${attrs}>${escapeXml(part.text)}</${part.name}>`
+      }
       const stickerId = "stickerId" in part ? part.stickerId : undefined
       const summary = "summary" in part ? part.summary : undefined
       if (stickerId !== undefined)

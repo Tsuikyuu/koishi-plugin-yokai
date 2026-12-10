@@ -6,6 +6,7 @@ import type {
   ExtensionAction,
   ExtensionContextProvider,
   ExtensionDispose,
+  ExtensionElement,
   ExtensionEventDeclaration,
   ExtensionScope,
   ExtensionTool,
@@ -57,6 +58,10 @@ export class YokaiKoishiService extends Service<YokaiServiceHandlers> implements
 
   registerEvents(events: ReadonlyArray<ExtensionEventDeclaration>, scope?: ExtensionScope): ExtensionDispose {
     return this.bindCallerDispose(this.handlers.registry.registerEvents(events, scope))
+  }
+
+  registerElements(elements: ReadonlyArray<ExtensionElement>, scope?: ExtensionScope): ExtensionDispose {
+    return this.bindCallerDispose(this.handlers.registry.registerElements(elements, scope))
   }
 
   registerContext(provider: ExtensionContextProvider, scope?: ExtensionScope): ExtensionDispose {
