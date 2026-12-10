@@ -2,13 +2,15 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import test from "node:test"
 import SQLite from "@koishijs/plugin-database-sqlite"
-import { Context } from "koishi"
+import { Bot, Context, h, Universal } from "koishi"
 import { Deferred, Effect, Fiber, Layer, Schema, Semaphore } from "effect"
 import type { ChannelKey } from "../src/channels/channel"
+import { createKoishiHistory } from "../src/channels/koishi-history"
 import { Message, MessageId, ParticipantId } from "../src/channels/message"
 import { ChannelMediaStore } from "../src/channels/media"
 import { ChannelPlatform, type ChannelHistory } from "../src/channels/messaging"
 import type { ChannelOutboundAction } from "../src/channels/message-action"
+import { registerHistoryModel } from "../src/channels/register-history"
 import { CharacterId } from "../src/characters/character"
 import { CharacterPreset } from "../src/characters/preset"
 import { CharacterCatalogStatic } from "../src/characters/static-catalog"
@@ -718,4 +720,258 @@ test("ExtensionRegistry.registerEvents validates custom tag declarations, reject
 
   dispose()
   assert.equal((await Effect.runPromise(registry.listChannelEvents(channel, defaultId))).length, 0)
+})
+
+test("ExtensionRegistry.registerElements validates tag rules, parses inbound and history custom elements, renders XML inside <message>, and auto-disposes", async () => {
+  const registry = makeExtensionRegistry()
+  const defaultId = Schema.decodeSync(CharacterId)("default")
+
+  assert.throws(
+    () => registry.registerElements([{ name: "BadTag", prompt: "x", parse: () => ({}) }]),
+    /无效/,
+  )
+  for (const reserved of ["text", "at", "image", "sticker", "share"]) {
+    assert.throws(
+      () => registry.registerElements([{ name: reserved, prompt: "x", parse: () => ({}) }]),
+      /冲突/,
+    )
+  }
+  assert.throws(
+    () => registry.registerElements([{ name: "forward", prompt: "   ", parse: () => ({}) }]),
+    /非空说明/,
+  )
+  assert.throws(
+    () => registry.registerElements([{ name: "forward", platform: "  ", prompt: "x", parse: () => ({}) }]),
+    /platform/,
+  )
+  assert.throws(
+    () => registry.registerElements([{ name: "forward", matchTypes: [], prompt: "x", parse: () => ({}) }]),
+    /matchTypes/,
+  )
+  assert.throws(
+    () => registry.registerElements([{ name: "forward", attributes: ["BadAttr"], prompt: "x", parse: () => ({}) }]),
+    /属性名无效/,
+  )
+
+  // Undeclared attribute returned at runtime is rejected; throwing parser is safely skipped
+  const disposeThrowing = registry.registerElements([
+    {
+      name: "broken-el",
+      platform: "milky",
+      matchTypes: ["milky:forward"],
+      attributes: ["forward_id"],
+      prompt: "<broken-el />",
+      parse: (el) => {
+        if (el.attrs.boom === "1") throw new Error("parse boom")
+        return { attributes: { undeclared: "1" } }
+      },
+    },
+  ])
+
+  const disposeForward = registry.registerElements([
+    {
+      name: "forward",
+      platform: "milky",
+      matchTypes: ["milky:forward"],
+      attributes: ["forward_id", "title", "summary"],
+      prompt: `<forward forward_id="..." title="..." summary="...">预览</forward>：合并转发聊天记录`,
+      parse: (el, parseCtx) => {
+        const forwardId = typeof el.attrs.forwardId === "string" ? el.attrs.forwardId : ""
+        if (forwardId === "") return undefined
+        const attrs: Record<string, string> = { forward_id: forwardId }
+        if (typeof el.attrs.title === "string" && el.attrs.title !== "") attrs.title = el.attrs.title
+        if (typeof el.attrs.summary === "string" && el.attrs.summary !== "") attrs.summary = el.attrs.summary
+        const preview =
+          typeof parseCtx.rawEvent === "object" &&
+          parseCtx.rawEvent !== null &&
+          "previewText" in parseCtx.rawEvent &&
+          typeof parseCtx.rawEvent.previewText === "string"
+            ? parseCtx.rawEvent.previewText
+            : undefined
+        return {
+          attributes: attrs,
+          ...(preview !== undefined ? { text: preview } : {}),
+        }
+      },
+    },
+  ])
+
+  assert.throws(
+    () => registry.registerElements([{ name: "forward", prompt: "dup", parse: () => ({}) }]),
+    /已注册/,
+  )
+
+  const forwardNode = h("milky:forward", {
+    forwardId: "fwd-100",
+    title: "群聊的聊天记录",
+    summary: "查看2条转发消息",
+    boom: "1",
+  })
+  // Non-matching platform is ignored
+  assert.equal(registry.parseElement(forwardNode, { platform: "onebot", channelId: "888" }), undefined)
+  // Broken parser throws -> falls through to valid forward parser
+  assert.deepEqual(
+    registry.parseElement(forwardNode, {
+      platform: "milky",
+      channelId: "888",
+      rawEvent: { previewText: "张三: 你好\n李四: 在的" },
+    }),
+    {
+      type: "custom",
+      name: "forward",
+      attributes: { forward_id: "fwd-100", title: "群聊的聊天记录", summary: "查看2条转发消息" },
+      text: "张三: 你好\n李四: 在的",
+    },
+  )
+
+  // End-to-end: standalone <milky:forward> ingested via KoishiHistory (both getMessageList sync and recordIncoming)
+  const ctx = new Context()
+  ctx.plugin(SQLite, { path: ":memory:" })
+  let registeredBot: Context["bots"][number] | undefined
+  ctx.plugin((botCtx) => {
+    const created: unknown = Reflect.construct(Bot, [botCtx, {}, "milky"])
+    assert.ok(created instanceof Bot)
+    const bot = botCtx.bots.find((candidate) => candidate.sn === created.sn)
+    assert.ok(bot)
+    bot.user = { id: "10001", name: "测试角色" }
+    bot.online()
+    bot.getMessageList = async () => ({
+      data: [
+        {
+          id: "m-hist-fwd",
+          timestamp: 1_700_000_000_000,
+          user: { id: "20001", name: "群友甲" },
+          channel: { id: "888", type: Universal.Channel.Type.TEXT },
+          guild: { id: "888" },
+          elements: [h("milky:forward", { forwardId: "fwd-hist", title: "历史记录", summary: "查看1条转发消息" })],
+        },
+      ],
+    })
+    registeredBot = bot
+  })
+  await ctx.start()
+  registerModels(ctx)
+  registerHistoryModel(ctx)
+  await ctx.database.prepared()
+
+  try {
+    assert.ok(registeredBot !== undefined)
+    await ctx.database.createChannel("milky", "888", { assignee: "10001" })
+    const lock = await Effect.runPromise(Semaphore.make(1))
+    const media = {
+      ingest: () => Effect.succeed(undefined),
+      read: () => Effect.succeed(undefined),
+    }
+    const koishiHistory = await Effect.runPromise(
+      createKoishiHistory(ctx, lock.withPermit, media, (el, parseCtx) => registry.parseElement(el, parseCtx)),
+    )
+
+    const session = registeredBot.session({
+      type: "message",
+      timestamp: 1_700_000_005_000,
+      user: { id: "20002", name: "群友乙" },
+      channel: { id: "888", type: Universal.Channel.Type.TEXT },
+      guild: { id: "888" },
+      message: {
+        id: "m-live-fwd",
+        elements: [h("milky:forward", { forwardId: "fwd-live", title: "群聊的聊天记录", summary: "查看2条转发消息" })],
+      },
+    })
+    session.event._data = { previewText: "甲: 第一句\n乙: 第二句" }
+
+    const received = await Effect.runPromise(koishiHistory.recordIncoming(session))
+    assert.ok(received !== undefined)
+    assert.equal(received.incoming.parts.length, 1)
+
+    const capturedInputs: ModelInput[] = []
+    const mockModel = Layer.succeed(
+      ModelGateway,
+      ModelGateway.of({
+        capabilities: { imageInput: true },
+        generate: (input) => {
+          capturedInputs.push(input)
+          return Effect.succeed<ModelOutput>({
+            text: `<response><think>看到了转发</think><actions><message>收到转发啦</message></actions></response>`,
+          })
+        },
+      }),
+    )
+    const mockStickers = Layer.succeed(
+      CharacterStickers,
+      CharacterStickers.of({
+        list: () => Effect.succeed([]),
+        load: () => Effect.die("unused"),
+        save: () => Effect.die("unused"),
+        update: () => Effect.die("unused"),
+        remove: () => Effect.die("unused"),
+      }),
+    )
+    registeredBot.sendMessage = async () => ["sent-1"]
+
+    const roleplayLayer = ChannelRoleplayLive("Asia/Shanghai", undefined).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          databaseLayer(ctx.database, lock.withPermit),
+          CharacterCatalogStatic([samplePreset]),
+          ChannelTriggersLive,
+          mockModel,
+          koishiHistory.channelPlatform(session),
+          Layer.succeed(ChannelMediaStore, media),
+          mockStickers,
+          Layer.succeed(ExtensionRegistry, registry),
+        ),
+      ),
+    )
+
+    await Effect.runPromise(
+      Effect.flatMap(ChannelRoleplay, (roleplay) =>
+        roleplay.reply({
+          key: { platform: "milky", channelId: "888" },
+          presetId: defaultId,
+          incoming: [received.incoming],
+          observed: { reason: "测试合并转发" },
+        }),
+      ).pipe(Effect.provide(roleplayLayer)),
+    )
+
+    const userMsg = capturedInputs[0]?.messages.find((m) => m.role === "user")
+    const userPrompt = typeof userMsg?.content === "string" ? userMsg.content : ""
+    assert.ok(userPrompt.includes("<available-elements>"))
+    assert.ok(
+      userPrompt.includes(`<forward forward_id="fwd-hist" title="历史记录" summary="查看1条转发消息" />`),
+    )
+    assert.ok(
+      userPrompt.includes(
+        `<forward forward_id="fwd-live" title="群聊的聊天记录" summary="查看2条转发消息">甲: 第一句\n乙: 第二句</forward>`,
+      ),
+    )
+
+    // Service auto-dispose cleans up registerElements when child plugin unloads
+    ctx.plugin(YokaiKoishiService, {
+      registry,
+      emitEvent: async () => true,
+      submitTrigger: async () => true,
+      getCharacterPreset: async () => samplePreset,
+      generateWithCharacter: async () => ({ text: "ok" }),
+    })
+    const childFork = ctx.plugin({
+      inject: ["yokai"],
+      apply: (child) => {
+        child.yokai.registerElements([
+          {
+            name: "voice-note",
+            prompt: "<voice-note />：语音条",
+            parse: () => ({}),
+          },
+        ])
+      },
+    })
+    assert.equal((await Effect.runPromise(registry.listElements(defaultId))).length, 3)
+    await childFork.dispose()
+    assert.equal((await Effect.runPromise(registry.listElements(defaultId))).length, 2)
+  } finally {
+    disposeThrowing()
+    disposeForward()
+    await ctx.stop()
+  }
 })
