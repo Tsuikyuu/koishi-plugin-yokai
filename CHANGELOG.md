@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-10
+
+### 新增
+- **声明式消息内自定义元素扩展（`registerElements`）**：
+  - 在 `ctx.yokai` 与 `ExtensionRegistry` 中新增 `registerElements(elements, scope)`，支持外部扩展按平台与入站元素类型将平台专有消息段解析为结构化 `CustomPart` 落库（禁止占用内置 `<text>`、`<at>`、`<image>`、`<sticker>`、`<share>` 标签，严格校验 XML 标签与属性白名单并隔离开销/异常）。
+  - 同时覆盖 `KoishiHistory` 实时入站消息（透传原生事件负载 `rawEvent`）与 `getMessageList` 历史同步，在 `<message>` 内渲染真实自定义 XML 子标签并在 User Prompt 注入 `<available-elements>` 说明。
+
+---
+
 ## 2026-12-06
 
 ### 新增
