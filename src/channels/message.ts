@@ -63,7 +63,15 @@ export const SharePart = Schema.Struct({
 )
 export type SharePart = typeof SharePart.Type
 
-export const BuiltInMessagePartTags: ReadonlySet<string> = new Set(["text", "at", "image", "sticker", "share"])
+// 平台内置的行内小表情（Satori 标准 <face>）：id 为平台表情 ID，name 为适配器提供的表情含义。
+export const FacePart = Schema.Struct({
+  type: Schema.Literal("face"),
+  id: Schema.NonEmptyString,
+  name: Schema.optionalKey(Schema.NonEmptyString),
+})
+export type FacePart = typeof FacePart.Type
+
+export const BuiltInMessagePartTags: ReadonlySet<string> = new Set(["text", "at", "image", "sticker", "share", "face"])
 
 const XmlTagName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]*$/))
 const XmlAttrName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]*$/))
@@ -77,7 +85,7 @@ export const CustomPart = Schema.Struct({
 }).check(Schema.makeFilter((part) => !BuiltInMessagePartTags.has(part.name)))
 export type CustomPart = typeof CustomPart.Type
 
-export const MessagePart = Schema.Union([TextPart, MentionPart, ImagePart, SharePart, CustomPart])
+export const MessagePart = Schema.Union([TextPart, MentionPart, ImagePart, SharePart, FacePart, CustomPart])
 export type MessagePart = typeof MessagePart.Type
 
 // time 是 Unix 毫秒时间戳；展示时由上下文构造器格式化。
@@ -96,6 +104,7 @@ export const messageText = (message: Message): string =>
     .map((part) => {
       if (part.type === "text") return part.text
       if (part.type === "at") return `@${part.name ?? part.target}`
+      if (part.type === "face") return `[表情:${part.name ?? part.id}]`
       if (part.type === "share") {
         const tag = part.source === undefined ? "[分享]" : `[分享｜${part.source}]`
         return [tag, part.title, part.summary, part.url].filter((item) => item !== undefined).join(" ")

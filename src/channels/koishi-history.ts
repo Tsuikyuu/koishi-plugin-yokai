@@ -87,7 +87,7 @@ const contentParts = (
   Effect.gen(function* () {
     const parts: MessagePart[] = []
     // 单条消息最多处理固定数量的图片；先占位，再并发落盘，保持原有顺序。
-    const pending: Array<{ readonly index: number; readonly source: string }> = []
+    const pending: Array<{ readonly index: number; readonly source: string; readonly kind: "image" | "sticker" }> = []
     let images = 0
     const walk = (nodes: readonly h[]): Effect.Effect<void> =>
       Effect.forEach(
@@ -111,11 +111,25 @@ const contentParts = (
               })
               return
             }
+            if (element.type === "face") {
+              // 行内小表情只保留语义，不递归下载适配器放在子元素中的兜底图片。
+              const id = element.attrs.id
+              const faceId = typeof id === "number" ? String(id) : id
+              if (typeof faceId !== "string" || faceId === "") return
+              const name = element.attrs.name
+              parts.push({
+                type: "face",
+                id: faceId,
+                ...(typeof name === "string" && name !== "" ? { name } : {}),
+              })
+              return
+            }
             if (element.type === "img" || element.type === "image") {
               const source = element.attrs.src ?? element.attrs.url
+              const kind = element.attrs.subType === "sticker" ? "sticker" : "image"
               const index = parts.length
-              parts.push({ type: "image", kind: "image", unavailable: true })
-              if (typeof source === "string" && source !== "" && images < 9) pending.push({ index, source })
+              parts.push({ type: "image", kind, unavailable: true })
+              if (typeof source === "string" && source !== "" && images < 9) pending.push({ index, source, kind })
               images++
               return
             }
@@ -153,11 +167,11 @@ const contentParts = (
     yield* walk(elements)
     const stored = yield* Effect.forEach(
       pending,
-      (item) => media.ingest(item.source).pipe(Effect.map((value) => ({ index: item.index, value }))),
+      (item) => media.ingest(item.source).pipe(Effect.map((value) => ({ index: item.index, kind: item.kind, value }))),
       { concurrency: 3 },
     )
-    for (const { index, value } of stored) {
-      if (value !== undefined) parts[index] = { type: "image", kind: "image", ...value }
+    for (const { index, kind, value } of stored) {
+      if (value !== undefined) parts[index] = { type: "image", kind, ...value }
     }
     return parts
   })

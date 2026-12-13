@@ -36,6 +36,8 @@ export const messageXml = (
       if (part.type === "text") return `<text>${escapeXml(part.text)}</text>`
       if (part.type === "at")
         return `<at user="${escapeXml(part.target)}"${part.name === undefined ? "" : ` name="${escapeXml(part.name)}"`} />`
+      if (part.type === "face")
+        return `<face id="${escapeXml(part.id)}"${part.name === undefined ? "" : ` name="${escapeXml(part.name)}"`} />`
       if (part.type === "share") {
         const attrs = [
           part.source === undefined ? "" : ` source="${escapeXml(part.source)}"`,

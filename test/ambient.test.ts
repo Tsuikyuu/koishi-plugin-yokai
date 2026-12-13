@@ -141,3 +141,32 @@ test("AmbientTriggersLive samples probabilistically and respects configured weig
     ),
   )
 })
+
+test("AmbientTriggersLive counts repeated faces as echo without treating them as images", async () => {
+  const cfg: AmbientProbeConfig = { ...DefaultAmbientProbeConfig, enabled: true }
+  const faceMessage = (id: string, sender: string, time: number): Message =>
+    Schema.decodeSync(Message)({ id, sender, time, parts: [{ type: "face", id: "179", name: "doge" }] })
+
+  const program = Effect.gen(function* () {
+    const ambient = yield* AmbientTriggers
+    const first = yield* ambient.observe(room, faceMessage("f1", "alice", 0), 0)
+    assert.equal(first.status, "accumulating")
+    if (first.status === "accumulating") {
+      // 小表情不计入发图加成，只有单人基础热度
+      assert.ok(Math.abs(first.heat - cfg.soloDelta) < 1e-9)
+    }
+    const second = yield* ambient.observe(room, faceMessage("f2", "bob", 0), 0)
+    assert.equal(second.status, "accumulating")
+    if (second.status === "accumulating") {
+      // 换人发送同一小表情视为复读
+      assert.ok(Math.abs(second.heat - (cfg.soloDelta + cfg.duoDelta + cfg.echoBonus)) < 1e-9)
+    }
+  })
+
+  await Effect.runPromise(
+    program.pipe(
+      Effect.provide(AmbientTriggersLive(cfg)),
+      Effect.provideService(Random.Random, sequenceRandom([0.999999, 0.999999])),
+    ),
+  )
+})

@@ -25,6 +25,7 @@ import { MaxCharacterStickers, StickerId, type Sticker } from "../src/characters
 import { CharacterStickers, StickerConflict, StickerNotFound } from "../src/characters/sticker-store"
 import { stickerStoreLayer } from "../src/characters/koishi-sticker-store"
 import { buildChannelContext } from "../src/dialogue/context/build-context"
+import { messageXml } from "../src/dialogue/context/xml"
 import { countAvailableImages, selectImages } from "../src/dialogue/context/attachments"
 import type { ChannelTrigger } from "../src/dialogue/trigger"
 import { decodeChannelResponse } from "../src/dialogue/response/parse-xml"
@@ -349,6 +350,76 @@ test("incoming mentions and images keep structured parts across history reads", 
       }).pipe(Effect.provide(history.channelPlatform(session))),
     )
     assert.deepEqual(restored.messages[0]?.parts, received.incoming.parts)
+  } finally {
+    fork.dispose()
+    await app.lifecycle.flush()
+    await app.stop()
+  }
+})
+
+test("incoming faces stay inline semantic parts without downloading fallback images", async () => {
+  const app = new Context()
+  app.plugin(SQLite, { path: ":memory:" })
+  registerHistoryModel(app)
+  const sent: string[] = []
+  const { bot, fork } = addBot(app, sent)
+  await app.start()
+  try {
+    const ingested: string[] = []
+    const storedItem: StoredMedia = { sha256: "b".repeat(64), mimeType: "image/gif", byteLength: gif.byteLength }
+    const media: ChannelMediaStore["Service"] = {
+      ingest: (source) =>
+        Effect.sync(() => {
+          ingested.push(source)
+          return storedItem
+        }),
+      read: () => Effect.succeed(gif),
+    }
+    const history = await Effect.runPromise(
+      Effect.gen(function* () {
+        const lock = yield* Semaphore.make(1)
+        return yield* createKoishiHistory(app, lock.withPermit, media)
+      }),
+    )
+    const session = bot.session({
+      type: "message",
+      timestamp: 1000,
+      user: { id: "human", name: "Human" },
+      channel: { id: "room", type: Universal.Channel.Type.TEXT },
+      guild: { id: "guild" },
+      message: {
+        id: "m-face",
+        content:
+          '哈<face id="179" name="doge" platform="milky"><img src="https://koishi.js.org/QFace/gif/s179.gif"/></face>' +
+          '<face id="99999"/><img sub-type="sticker" src="https://example.invalid/market.gif"/>',
+      },
+    })
+    const received = await Effect.runPromise(history.recordIncoming(session))
+    assert.ok(received)
+    assert.deepEqual(received.incoming.parts, [
+      { type: "text", text: "哈" },
+      { type: "face", id: "179", name: "doge" },
+      { type: "face", id: "99999" },
+      { type: "image", kind: "sticker", sha256: "b".repeat(64), mimeType: "image/gif", byteLength: gif.byteLength },
+    ])
+    assert.deepEqual(ingested, ["https://example.invalid/market.gif"])
+    assert.equal(
+      messageXml(received.incoming),
+      '<message id="m-face" sender="human" time="1000"><text>哈</text><face id="179" name="doge" /><face id="99999" /><image kind="sticker" attached="false" /></message>',
+    )
+    const row = (await app.database.get("yokai_history", { messageId: "m-face" }))[0]
+    assert.equal(row?.text, "哈[表情:doge][表情:99999][表情包]")
+
+    const faceOnly = bot.session({
+      type: "message",
+      timestamp: 2000,
+      user: { id: "human", name: "Human" },
+      channel: { id: "room", type: Universal.Channel.Type.TEXT },
+      guild: { id: "guild" },
+      message: { id: "m-face-only", content: '<face id="179" name="doge"/>' },
+    })
+    const faceOnlyReceived = await Effect.runPromise(history.recordIncoming(faceOnly))
+    assert.deepEqual(faceOnlyReceived?.incoming.parts, [{ type: "face", id: "179", name: "doge" }])
   } finally {
     fork.dispose()
     await app.lifecycle.flush()
