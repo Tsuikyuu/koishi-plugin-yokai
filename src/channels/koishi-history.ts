@@ -58,7 +58,7 @@ const keyFields = ({ platform, channelId }: ChannelKey) => ({ platform, channelI
 export const encodeAction = (action: ChannelOutboundAction): h.Fragment => [
   ...(action.quote ? [h.quote(action.quote)] : []),
   ...(action.type === "sticker"
-    ? [h.image(action.bytes, action.mimeType)]
+    ? [h.image(action.bytes, action.mimeType, { subType: "sticker" })]
     : action.parts.map((part) => (part.type === "text" ? h.text(part.text) : h.at(part.user)))),
 ]
 
@@ -114,13 +114,14 @@ const contentParts = (
             if (element.type === "face") {
               // 行内小表情只保留语义，不递归下载适配器放在子元素中的兜底图片。
               const id = element.attrs.id
-              const faceId = typeof id === "number" ? String(id) : id
-              if (typeof faceId !== "string" || faceId === "") return
-              const name = element.attrs.name
+              const rawId = typeof id === "number" ? String(id) : typeof id === "string" ? id : ""
+              const faceId = rawId.trim()
+              if (faceId === "") return
+              const rawName = typeof element.attrs.name === "string" ? element.attrs.name.trim() : ""
               parts.push({
                 type: "face",
                 id: faceId,
-                ...(typeof name === "string" && name !== "" ? { name } : {}),
+                ...(rawName !== "" ? { name: rawName } : {}),
               })
               return
             }

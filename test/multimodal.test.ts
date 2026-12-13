@@ -416,10 +416,13 @@ test("incoming faces stay inline semantic parts without downloading fallback ima
       user: { id: "human", name: "Human" },
       channel: { id: "room", type: Universal.Channel.Type.TEXT },
       guild: { id: "guild" },
-      message: { id: "m-face-only", content: '<face id="179" name="doge"/>' },
+      message: { id: "m-face-only", content: '<face id=" 179 " name=" doge "/><face id="   " name="x"/><face id="21" name="   "/>' },
     })
     const faceOnlyReceived = await Effect.runPromise(history.recordIncoming(faceOnly))
-    assert.deepEqual(faceOnlyReceived?.incoming.parts, [{ type: "face", id: "179", name: "doge" }])
+    assert.deepEqual(faceOnlyReceived?.incoming.parts, [
+      { type: "face", id: "179", name: "doge" },
+      { type: "face", id: "21" },
+    ])
   } finally {
     fork.dispose()
     await app.lifecycle.flush()
@@ -455,6 +458,7 @@ test("outbound actions encode native mentions and sticker images", () => {
   const sticker = h.normalize(encodeAction(delivery))
   assert.equal(sticker.length, 1)
   assert.ok(sticker[0]?.type === "img" || sticker[0]?.type === "image")
+  assert.equal(sticker[0]?.attrs.subType, "sticker")
   const src = sticker[0]?.attrs.src
   assert.equal(typeof src, "string")
   if (typeof src === "string") {
