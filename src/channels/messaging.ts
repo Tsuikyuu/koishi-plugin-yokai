@@ -8,6 +8,8 @@ export interface ChannelHistory {
   readonly participants: ReadonlyArray<Participant>
   // 消息触发：排除触发消息。定时触发：取触发时间之前的历史，不伪造消息。
   readonly messages: ReadonlyArray<Message>
+  // 当前滑窗或触发消息引用、但不在近期滑窗内的较早消息（按时间升序去重）。
+  readonly quotedMessages?: ReadonlyArray<Message>
   // 私聊不提供 @ 提及。
   readonly direct: boolean
   // 触发消息存在引用时，标识被引用消息是否由当前机器人发出。

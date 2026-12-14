@@ -25,20 +25,36 @@ export const selectImages = (
   knownStickerHashes: ReadonlySet<string> = new Set(),
   limit: number = MaxAttachedImages,
 ): ReadonlyArray<ImageCandidate> => {
+  const quotedMessages = history.quotedMessages ?? []
+  const historyById = new Map(history.messages.map((message) => [message.id, message]))
+  const quotedById = new Map(quotedMessages.map((message) => [message.id, message]))
   const queue: Message[] = []
+  const queuedIds = new Set<MessageId>()
+  const enqueue = (message: Message | undefined) => {
+    if (message === undefined || queuedIds.has(message.id)) return
+    queuedIds.add(message.id)
+    queue.push(message)
+  }
   if (trigger.type === "message") {
     const incomingById = new Map(trigger.messages.map((message) => [message.id, message]))
     for (const message of [...trigger.messages].reverse()) {
-      queue.push(message)
+      enqueue(message)
       const quote = message.quote
       const quoted =
         quote === undefined
           ? undefined
-          : (incomingById.get(quote) ?? history.messages.find((message) => message.id === quote))
-      if (quoted !== undefined) queue.push(quoted)
+          : (incomingById.get(quote) ?? historyById.get(quote) ?? quotedById.get(quote))
+      enqueue(quoted)
     }
   }
-  queue.push(...[...history.messages].reverse())
+  for (const message of [...history.messages].reverse()) {
+    enqueue(message)
+    const quote = message.quote
+    if (quote !== undefined) enqueue(quotedById.get(quote))
+  }
+  for (const message of [...quotedMessages].reverse()) {
+    enqueue(message)
+  }
 
   const seen = new Set<string>(knownStickerHashes)
   const selected: ImageCandidate[] = []
@@ -75,6 +91,7 @@ export const countAvailableImages = (
   const messages = [
     ...(trigger.type === "message" ? trigger.messages : []),
     ...history.messages,
+    ...(history.quotedMessages ?? []),
   ]
   for (const message of messages) {
     if (message.sender === history.bot.id) continue

@@ -9,12 +9,18 @@ export interface TriggerMatchTarget {
 }
 
 // 从频道历史推导触发判定所需的机器人身份与引用归属。
-export const triggerTargetFromHistory = (message: Message, history: ChannelHistory): TriggerMatchTarget => ({
-  botId: history.bot.id,
-  quotedBot:
-    message.quote !== undefined &&
-    (history.quotedBot ?? history.messages.some((item) => item.id === message.quote && item.sender === history.bot.id)),
-})
+export const triggerTargetFromHistory = (message: Message, history: ChannelHistory): TriggerMatchTarget => {
+  if (message.quote === undefined) {
+    return { botId: history.bot.id, quotedBot: false }
+  }
+  const matched =
+    history.messages.find((item) => item.id === message.quote) ??
+    history.quotedMessages?.find((item) => item.id === message.quote)
+  return {
+    botId: history.bot.id,
+    quotedBot: matched !== undefined ? matched.sender === history.bot.id : (history.quotedBot ?? false),
+  }
+}
 
 export type GroupTriggerRule = "at" | "quote" | "name-prefix" | "name-contains"
 

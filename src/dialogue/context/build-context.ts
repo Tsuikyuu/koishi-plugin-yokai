@@ -39,13 +39,15 @@ export const buildChannelContext: ChannelContextBuilder = ({
   const knownStickers = new Map<string, KnownStickerView>(
     stickers.map((sticker) => [sticker.sha256, { id: sticker.id, summary: sticker.summary }]),
   )
+  const quotedMessages = history.quotedMessages ?? []
   const known = new Map(
-    [...history.messages, ...(trigger.type === "message" ? trigger.messages : [])].map((message) => [
+    [...quotedMessages, ...history.messages, ...(trigger.type === "message" ? trigger.messages : [])].map((message) => [
       message.id,
       message,
     ]),
   )
   const stickerLines = stickers.map((sticker) => `<sticker id="${escapeXml(sticker.id)}">${escapeXml(sticker.summary)}</sticker>`)
+  const quotedLines = quotedMessages.map((message) => messageXml(message, refs, knownStickers))
   // 保持 history.messages 原有顺序不变，仅将外部互动事件按时间戳穿插进对应位置。
   const historyLines: string[] = []
   const pendingEvents = [...(channelEvents ?? [])].sort((left, right) => left.time - right.time)
@@ -94,6 +96,12 @@ export const buildChannelContext: ChannelContextBuilder = ({
     `<stickers count="${stickers.length}" limit="${MaxCharacterStickers}">${
       stickerLines.length === 0 ? "" : `\n${stickerLines.join("\n")}\n`
     }</stickers>`,
+    ...(quotedLines.length === 0
+      ? []
+      : [
+          "# 被引用的较早消息",
+          `<quoted>${quotedLines.join("\n")}</quoted>`,
+        ]),
     "# 平台历史",
     `<history>${historyLines.join("\n")}</history>`,
     ...(trigger.type === "message"

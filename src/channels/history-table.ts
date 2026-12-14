@@ -10,7 +10,7 @@ export interface HistoryRow {
   guildId: string | null
   userId: string
   referrer: string | null
-  direction: "incoming" | "outgoing"
+  direction: "incoming" | "outgoing" | "quoted"
   messageId: string
   senderId: string
   senderName: string

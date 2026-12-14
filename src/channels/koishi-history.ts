@@ -14,6 +14,9 @@ type BotInstance = Context["bots"][number]
 
 const PlatformHistoryTimeoutMs = 15_000
 const PlatformSendTimeoutMs = 30_000
+export const MaxRecoveredQuotes = 10
+
+const QuoteMetadataTags: ReadonlySet<string> = new Set(["quote", "user", "author", "member", "channel"])
 
 interface ChannelSyncEntry {
   readonly lock: Semaphore.Semaphore
@@ -161,6 +164,7 @@ const contentParts = (
               parts.push(shared)
               return
             }
+            if (QuoteMetadataTags.has(element.type)) return
             if (element.children.length > 0) yield* walk(element.children)
           }),
         { discard: true },
@@ -216,10 +220,13 @@ const describePlatformError = (error: unknown): string => {
   return parts.join(" ") || "未知错误"
 }
 
-const idOf = (item: Universal.Message): string | undefined => {
-  const raw = item.id ?? item.messageId
-  return typeof raw === "string" && raw !== "" ? raw : undefined
-}
+const nonEmptyId = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim() !== "" ? value : undefined
+
+const nonEmptyName = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined
+
+const idOf = (item: Universal.Message): string | undefined => nonEmptyId(item.id ?? item.messageId)
 
 const timeOf = (item: Universal.Message): number | undefined => {
   const raw = item.timestamp ?? item.createdAt
@@ -227,11 +234,97 @@ const timeOf = (item: Universal.Message): number | undefined => {
 }
 
 const quoteOf = (item: Universal.Message, elements: readonly h[]): string | undefined => {
-  if (typeof item.quote?.id === "string" && item.quote.id !== "") return item.quote.id
+  const directQuoteId = item.quote === undefined ? undefined : idOf(item.quote)
+  if (directQuoteId !== undefined) return directQuoteId
   const quoteElement = elements.find((element) => element.type === "quote")
-  const attrId = quoteElement?.attrs.id
-  return typeof attrId === "string" && attrId !== "" ? attrId : undefined
+  return nonEmptyId(quoteElement?.attrs.id)
 }
+
+interface InboundQuoteSnapshot {
+  readonly id: string
+  readonly channelId: string | undefined
+  readonly senderId: string | undefined
+  readonly senderName: string | undefined
+  readonly time: number | undefined
+  readonly elements: readonly h[]
+  readonly quote: string | undefined
+}
+
+const extractSessionQuote = (session: Session, outerElements: readonly h[]): InboundQuoteSnapshot | undefined => {
+  const outerQuoteEl = outerElements.find((element) => element.type === "quote")
+  const outerQuoteId = nonEmptyId(outerQuoteEl?.attrs.id)
+  if (session.quote !== undefined) {
+    const directQuoteId = idOf(session.quote)
+    const id = directQuoteId ?? outerQuoteId
+    if (id === undefined) return undefined
+    const rawElements: readonly h[] =
+      session.quote.elements ??
+      (typeof session.quote.content === "string" && session.quote.content !== ""
+        ? h.parse(session.quote.content)
+        : directQuoteId === undefined && outerQuoteEl !== undefined
+          ? outerQuoteEl.children
+          : [])
+    const userEl = rawElements.find((el) => el.type === "user" || el.type === "author")
+    const memberEl = rawElements.find((el) => el.type === "member")
+    const channelEl = rawElements.find((el) => el.type === "channel")
+    const elements = rawElements.filter((el) => !QuoteMetadataTags.has(el.type))
+    const senderId =
+      nonEmptyId(session.quote.user?.id) ??
+      nonEmptyId(session.quote.user?.userId) ??
+      nonEmptyId(session.quote.member?.user?.id) ??
+      nonEmptyId(session.quote.member?.user?.userId) ??
+      nonEmptyId(userEl?.attrs.id) ??
+      nonEmptyId(userEl?.attrs.userId)
+    const senderName =
+      nonEmptyName(session.quote.member?.nick) ??
+      nonEmptyName(session.quote.member?.name) ??
+      nonEmptyName(session.quote.user?.nick) ??
+      nonEmptyName(session.quote.user?.name) ??
+      nonEmptyName(session.quote.user?.nickname) ??
+      nonEmptyName(session.quote.user?.username) ??
+      nonEmptyName(memberEl?.attrs.nick) ??
+      nonEmptyName(memberEl?.attrs.name) ??
+      nonEmptyName(userEl?.attrs.nick) ??
+      nonEmptyName(userEl?.attrs.name)
+    return {
+      id,
+      channelId: nonEmptyId(session.quote.channel?.id) ?? nonEmptyId(channelEl?.attrs.id),
+      senderId,
+      senderName,
+      time: timeOf(session.quote),
+      elements,
+      quote: quoteOf(session.quote, rawElements),
+    }
+  }
+  if (outerQuoteEl === undefined || outerQuoteId === undefined) return undefined
+  const userEl = outerQuoteEl.children.find((el) => el.type === "user" || el.type === "author")
+  const memberEl = outerQuoteEl.children.find((el) => el.type === "member")
+  const channelEl = outerQuoteEl.children.find((el) => el.type === "channel")
+  const nestedQuoteEl = outerQuoteEl.children.find((el) => el.type === "quote")
+  const rawTime = outerQuoteEl.attrs.timestamp ?? outerQuoteEl.attrs.time
+  const parsedTime =
+    typeof rawTime === "number"
+      ? rawTime
+      : typeof rawTime === "string" && rawTime.trim() !== ""
+        ? Number(rawTime)
+        : Number.NaN
+  return {
+    id: outerQuoteId,
+    channelId: nonEmptyId(channelEl?.attrs.id),
+    senderId: nonEmptyId(userEl?.attrs.id) ?? nonEmptyId(userEl?.attrs.userId),
+    senderName:
+      nonEmptyName(memberEl?.attrs.nick) ??
+      nonEmptyName(memberEl?.attrs.name) ??
+      nonEmptyName(userEl?.attrs.nick) ??
+      nonEmptyName(userEl?.attrs.name),
+    time: Number.isFinite(parsedTime) && parsedTime >= 0 ? Math.trunc(parsedTime) : undefined,
+    elements: outerQuoteEl.children.filter((el) => !QuoteMetadataTags.has(el.type)),
+    quote: nonEmptyId(nestedQuoteEl?.attrs.id),
+  }
+}
+
+const hasKnownRowSender = (row: Pick<HistoryRow, "direction" | "userId">): boolean =>
+  row.direction !== "quoted" || row.userId !== ""
 
 // Satori 规定 getMessageList 返回旧到新升序；若个别适配器按新到旧返回则翻转为正序。
 const normalizeChronological = (items: ReadonlyArray<Universal.Message>): ReadonlyArray<Universal.Message> => {
@@ -479,7 +572,7 @@ export const createKoishiHistory = (
               const channelRow = await ctx.database.getChannel(key.platform, key.channelId, ["assignee", "guildId"])
               const recentRows = await ctx.database.get(
                 "yokai_history",
-                keyFields(key),
+                { ...keyFields(key), direction: { $ne: "quoted" } },
                 { sort: { id: "desc" }, limit: 10 },
               )
               const latest = recentRows[0]
@@ -677,6 +770,74 @@ export const createKoishiHistory = (
       serialize,
     )
 
+    interface PreparedFallbackQuote {
+      readonly entry: PreparedHistoryEntry
+      readonly message: Message
+      readonly participant: Participant | undefined
+    }
+
+    const prepareQuoteFallback = (
+      session: Session,
+      key: ChannelKey,
+      snapshot: InboundQuoteSnapshot,
+    ): Effect.Effect<PreparedFallbackQuote | undefined> =>
+      Effect.gen(function* () {
+        if (snapshot.channelId !== undefined && snapshot.channelId !== key.channelId) return undefined
+        if (snapshot.elements.length === 0) return undefined
+        const quoteCustomParser =
+          parseCustomElement === undefined
+            ? undefined
+            : {
+                context: { platform: key.platform, channelId: key.channelId },
+                parse: parseCustomElement,
+              }
+        const quoteParts = yield* contentParts(media, snapshot.elements, quoteCustomParser)
+        if (isBlank(quoteParts)) return undefined
+        const actualSenderId = snapshot.senderId
+        const fallbackSenderId = session.selfId === "unknown" ? "unknown-sender" : "unknown"
+        const resolvedSenderId = actualSenderId ?? fallbackSenderId
+        const fromSelf = actualSenderId !== undefined && actualSenderId === session.selfId
+        const botDisplayName = yield* Effect.sync(() => session.bot.user?.name)
+        const resolvedSenderName =
+          snapshot.senderName ?? (fromSelf ? botDisplayName : undefined) ?? resolvedSenderId
+        const decodedMessage = yield* Effect.result(
+          Schema.decodeUnknownEffect(Message)({
+            id: snapshot.id,
+            sender: resolvedSenderId,
+            time: snapshot.time ?? 0,
+            parts: quoteParts,
+            ...(snapshot.quote !== undefined && snapshot.quote !== snapshot.id ? { quote: snapshot.quote } : {}),
+          }),
+        )
+        if (Result.isFailure(decodedMessage)) return undefined
+        const decodedParticipant = yield* Effect.result(
+          Schema.decodeUnknownEffect(Participant)({
+            id: resolvedSenderId,
+            name: resolvedSenderName,
+          }),
+        )
+        if (Result.isFailure(decodedParticipant)) return undefined
+        const text = messageText(decodedMessage.success)
+        return {
+          message: decodedMessage.success,
+          participant: actualSenderId === undefined ? undefined : decodedParticipant.success,
+          entry: {
+            messageId: decodedMessage.success.id,
+            direct: session.isDirect,
+            guildId: session.guildId || null,
+            userId: actualSenderId ?? "",
+            referrer: null,
+            direction: "quoted",
+            senderId: decodedParticipant.success.id,
+            senderName: decodedParticipant.success.name,
+            time: new Date(decodedMessage.success.time),
+            text,
+            parts: decodedMessage.success.parts,
+            quote: decodedMessage.success.quote ?? null,
+          },
+        }
+      })
+
     const recordIncoming: KoishiHistory["recordIncoming"] = Effect.fn("KoishiHistory.recordIncoming")(
       function* (session) {
         const key = keyOf(session)
@@ -686,6 +847,7 @@ export const createKoishiHistory = (
           yield* Ref.update(pendingRealtime, (current) => new Set([...current, realtimeTag]))
         }
         return yield* Effect.gen(function* () {
+          const elements = sessionElements(session)
           const customParser =
             parseCustomElement === undefined || key === undefined
               ? undefined
@@ -697,7 +859,7 @@ export const createKoishiHistory = (
                   },
                   parse: parseCustomElement,
                 }
-          const parts = yield* contentParts(media, sessionElements(session), customParser)
+          const parts = yield* contentParts(media, elements, customParser)
           if (isBlank(parts)) {
             yield* Effect.logDebug("消息无可识别内容，不写入历史")
             return
@@ -709,12 +871,17 @@ export const createKoishiHistory = (
             ...(session.guildId ? { guildId: session.guildId } : {}),
             referrer: session.event.referrer == null ? null : (JSON.stringify(session.event.referrer) ?? null),
           })
+          const quoteSnapshot = extractSessionQuote(session, elements)
+          const sameQuoteChannel =
+            quoteSnapshot !== undefined &&
+            (quoteSnapshot.channelId === undefined || quoteSnapshot.channelId === key.channelId)
+          const quoteId = sameQuoteChannel ? quoteSnapshot.id : undefined
           const incoming = yield* Schema.decodeUnknownEffect(Message)({
             id: session.messageId,
             sender: session.userId,
             time: session.timestamp,
             parts,
-            ...(session.quote?.id ? { quote: session.quote.id } : {}),
+            ...(quoteId !== undefined && quoteId !== session.messageId ? { quote: quoteId } : {}),
           }).pipe(Effect.mapError(() => new KoishiHistoryError({ operation: "record" })))
           const participant = yield* Schema.decodeUnknownEffect(Participant)({
             id: session.userId,
@@ -723,32 +890,106 @@ export const createKoishiHistory = (
           const botId = yield* Schema.decodeUnknownEffect(ParticipantId)(session.selfId).pipe(
             Effect.mapError(() => new KoishiHistoryError({ operation: "record" })),
           )
-          const { isDuplicate, quotedSenderId } = yield* Effect.tryPromise({
+          const where = keyFields(key)
+          const precheck = yield* Effect.tryPromise({
             try: async () => {
               const existing = await ctx.database.get(
                 "yokai_history",
-                { ...key, messageId: incoming.id },
+                { ...where, messageId: incoming.id },
                 { fields: ["id"], limit: 1 },
               )
-              if (existing.length > 0) return { isDuplicate: true, quotedSenderId: undefined }
-              if (incoming.quote === undefined) return { isDuplicate: false, quotedSenderId: undefined }
-              if (session.quote?.user?.id !== undefined) {
-                return { isDuplicate: false, quotedSenderId: session.quote.user.id }
-              }
-              const [quoted] = await ctx.database.get(
-                "yokai_history",
-                { ...key, messageId: incoming.quote },
-                { fields: ["senderId"], limit: 1 },
-              )
-              return { isDuplicate: false, quotedSenderId: quoted?.senderId }
+              if (existing.length > 0) return { isDuplicate: true, existingQuote: undefined } as const
+              const [existingQuote] =
+                incoming.quote === undefined
+                  ? []
+                  : await ctx.database.get(
+                      "yokai_history",
+                      { ...where, messageId: incoming.quote },
+                      { fields: ["senderId", "userId", "direction"], limit: 1 },
+                    )
+              return { isDuplicate: false, existingQuote } as const
             },
             catch: () => new KoishiHistoryError({ operation: "record" }),
           }).pipe(Effect.uninterruptible, serialize)
-          if (isDuplicate) {
+          if (precheck.isDuplicate) {
             yield* Effect.logDebug(`消息 ${incoming.id} 已在历史中，视为重复事件`)
             return
           }
-          yield* record(session, incoming, participant, "incoming")
+          const preparedQuote =
+            incoming.quote !== undefined && precheck.existingQuote === undefined && quoteSnapshot !== undefined
+              ? yield* prepareQuoteFallback(session, key, quoteSnapshot)
+              : undefined
+          const channelId = session.channelId
+          const userId = session.userId
+          if (!channelId || !userId) {
+            return yield* Effect.fail(new KoishiHistoryError({ operation: "record" }))
+          }
+          const committed = yield* Effect.tryPromise({
+            try: async () => {
+              const existing = await ctx.database.get(
+                "yokai_history",
+                { ...where, messageId: incoming.id },
+                { fields: ["id"], limit: 1 },
+              )
+              if (existing.length > 0) return { isDuplicate: true, raceQuote: undefined } as const
+              let raceQuote: Pick<HistoryRow, "senderId" | "userId" | "direction"> | undefined
+              if (preparedQuote !== undefined) {
+                const [already] = await ctx.database.get(
+                  "yokai_history",
+                  { ...where, messageId: preparedQuote.entry.messageId },
+                  { fields: ["senderId", "userId", "direction"], limit: 1 },
+                )
+                if (already !== undefined) {
+                  raceQuote = already
+                } else {
+                  await ctx.database.create("yokai_history", {
+                    platform: key.platform,
+                    channelId,
+                    direct: preparedQuote.entry.direct,
+                    guildId: preparedQuote.entry.guildId,
+                    userId: preparedQuote.entry.userId,
+                    referrer: preparedQuote.entry.referrer,
+                    direction: preparedQuote.entry.direction,
+                    messageId: preparedQuote.entry.messageId,
+                    senderId: preparedQuote.entry.senderId,
+                    senderName: preparedQuote.entry.senderName,
+                    time: preparedQuote.entry.time,
+                    text: preparedQuote.entry.text,
+                    parts: preparedQuote.entry.parts,
+                    quote: preparedQuote.entry.quote,
+                  })
+                }
+              }
+              await ctx.database.create("yokai_history", {
+                platform: session.platform,
+                channelId,
+                direct: session.isDirect,
+                guildId: session.guildId || null,
+                userId,
+                referrer: session.event.referrer == null ? null : (JSON.stringify(session.event.referrer) ?? null),
+                direction: "incoming",
+                messageId: incoming.id,
+                senderId: participant.id,
+                senderName: participant.name,
+                time: new Date(incoming.time),
+                text: messageText(incoming),
+                parts: incoming.parts,
+                quote: incoming.quote ?? null,
+              })
+              return { isDuplicate: false, raceQuote } as const
+            },
+            catch: () => new KoishiHistoryError({ operation: "record" }),
+          }).pipe(Effect.uninterruptible, serialize)
+          if (committed.isDuplicate) {
+            yield* Effect.logDebug(`消息 ${incoming.id} 已在历史中，视为重复事件`)
+            return
+          }
+          const resolvedExistingQuote = precheck.existingQuote ?? committed.raceQuote
+          const dbQuoteSenderId =
+            resolvedExistingQuote !== undefined && hasKnownRowSender(resolvedExistingQuote)
+              ? resolvedExistingQuote.senderId
+              : undefined
+          const quotedSenderId = dbQuoteSenderId ?? (sameQuoteChannel ? quoteSnapshot?.senderId : undefined)
           return {
             key,
             incoming,
@@ -917,6 +1158,8 @@ export const createKoishiHistory = (
             const where = keyFields(key)
             const queried = yield* Effect.tryPromise({
               try: async () => {
+                let rows: HistoryRow[]
+                let incomingRows: ReadonlyArray<HistoryRow>
                 if ("beforeMessageId" in query) {
                   const [incoming] = await ctx.database.get(
                     "yokai_history",
@@ -924,66 +1167,159 @@ export const createKoishiHistory = (
                     { limit: 1 },
                   )
                   if (!incoming) return undefined
-                  const rows = await ctx.database.get(
+                  rows = await ctx.database.get(
                     "yokai_history",
-                    { ...where, id: { $lt: incoming.id } },
+                    { ...where, direction: { $ne: "quoted" }, id: { $lt: incoming.id } },
                     { sort: { id: "desc" }, limit: Math.min(query.limit, 50) },
                   )
                   const batchIds = query.incomingIds ?? [query.beforeMessageId]
-                  const incomingRows =
+                  incomingRows =
                     batchIds.length <= 1
                       ? [incoming]
                       : await ctx.database.get("yokai_history", { ...where, messageId: { $in: [...batchIds] } })
-                  const inWindow =
-                    incoming.quote === null ? undefined : rows.find((row) => row.messageId === incoming.quote)
-                  const [quoted] =
-                    incoming.quote === null || inWindow !== undefined
-                      ? []
-                      : await ctx.database.get(
-                          "yokai_history",
-                          { ...where, messageId: incoming.quote },
-                          { fields: ["senderId"], limit: 1 },
-                        )
-                  return {
-                    rows,
-                    incomingRows,
-                    quotedSenderId: inWindow?.senderId ?? quoted?.senderId ?? session.quote?.user?.id,
-                  }
+                } else {
+                  rows = await ctx.database.get(
+                    "yokai_history",
+                    { ...where, direction: { $ne: "quoted" }, time: { $lt: new Date(query.beforeTime) } },
+                    { sort: { id: "desc" }, limit: Math.min(query.limit, 50) },
+                  )
+                  incomingRows = []
                 }
-                const rows = await ctx.database.get(
-                  "yokai_history",
-                  { ...where, time: { $lt: new Date(query.beforeTime) } },
-                  { sort: { id: "desc" }, limit: Math.min(query.limit, 50) },
-                )
-                const emptyIncoming: ReadonlyArray<HistoryRow> = []
-                return { rows, incomingRows: emptyIncoming, quotedSenderId: undefined }
+                const presentIds = new Set<string>([
+                  ...rows.map((row) => row.messageId),
+                  ...incomingRows.map((row) => row.messageId),
+                ])
+                const orderedSources = [
+                  ...[...incomingRows].sort((left, right) => right.id - left.id),
+                  ...rows,
+                ]
+                const candidateQuoteIds: string[] = []
+                const seenQuoteIds = new Set<string>()
+                for (const source of orderedSources) {
+                  const quoteId = source.quote
+                  if (quoteId === null || quoteId === "" || presentIds.has(quoteId) || seenQuoteIds.has(quoteId)) {
+                    continue
+                  }
+                  seenQuoteIds.add(quoteId)
+                  candidateQuoteIds.push(quoteId)
+                }
+                const fetchedQuotes =
+                  candidateQuoteIds.length === 0
+                    ? []
+                    : await ctx.database.get(
+                        "yokai_history",
+                        { ...where, messageId: { $in: candidateQuoteIds } },
+                      )
+                return {
+                  rows,
+                  incomingRows,
+                  candidateQuoteIds,
+                  fetchedQuotes,
+                }
               },
               catch: () => new ChannelPlatformError({ operation: "history" }),
             }).pipe(Effect.uninterruptible, serialize)
             if (queried === undefined) {
               return yield* Effect.fail(new ChannelPlatformError({ operation: "history" }))
             }
-            const { rows, incomingRows, quotedSenderId } = queried
+            const { rows, incomingRows, candidateQuoteIds, fetchedQuotes } = queried
+            const fetchedQuotesById = new Map(fetchedQuotes.map((row) => [row.messageId, row]))
+            const quoteSnapshot = extractSessionQuote(session, sessionElements(session))
+            const sameQuoteChannel =
+              quoteSnapshot !== undefined &&
+              (quoteSnapshot.channelId === undefined || quoteSnapshot.channelId === key.channelId)
+            const liveFallback =
+              sameQuoteChannel &&
+              quoteSnapshot !== undefined &&
+              candidateQuoteIds.includes(quoteSnapshot.id) &&
+              !fetchedQuotesById.has(quoteSnapshot.id)
+                ? yield* prepareQuoteFallback(session, key, quoteSnapshot)
+                : undefined
+
+            type SelectedQuote =
+              | { readonly kind: "row"; readonly row: HistoryRow }
+              | { readonly kind: "fallback"; readonly fallback: PreparedFallbackQuote }
+            const selectedQuotes: SelectedQuote[] = []
+            for (const quoteId of candidateQuoteIds) {
+              if (selectedQuotes.length >= MaxRecoveredQuotes) break
+              const row = fetchedQuotesById.get(quoteId)
+              if (row !== undefined) {
+                selectedQuotes.push({ kind: "row", row })
+              } else if (liveFallback !== undefined && liveFallback.message.id === quoteId) {
+                selectedQuotes.push({ kind: "fallback", fallback: liveFallback })
+              }
+            }
+            selectedQuotes.sort((left, right) => {
+              const leftTime = left.kind === "row" ? left.row.time.getTime() : left.fallback.message.time
+              const rightTime = right.kind === "row" ? right.row.time.getTime() : right.fallback.message.time
+              if (leftTime !== rightTime) return leftTime - rightTime
+              const leftOrder = left.kind === "row" ? left.row.id : Number.MAX_SAFE_INTEGER
+              const rightOrder = right.kind === "row" ? right.row.id : Number.MAX_SAFE_INTEGER
+              return leftOrder - rightOrder
+            })
+
             const messages = yield* Effect.forEach([...rows].reverse(), (row) =>
               messageFromRow(row).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "history" }))),
+            )
+            const quotedMessages = yield* Effect.forEach(selectedQuotes, (item) =>
+              item.kind === "row"
+                ? messageFromRow(item.row).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "history" })))
+                : Effect.succeed(item.fallback.message),
             )
             const botName = yield* Effect.sync(() => session.bot.user?.name || session.selfId)
             const bot = yield* Schema.decodeUnknownEffect(Participant)({
               id: session.selfId,
               name: botName,
             }).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "history" })))
-            const participants = yield* Effect.forEach([...rows, ...incomingRows], (row) =>
+            const quotedParticipantRows = selectedQuotes.flatMap((item) =>
+              item.kind === "row" && hasKnownRowSender(item.row) ? [item.row] : [],
+            )
+            const fallbackParticipants = selectedQuotes.flatMap((item) =>
+              item.kind === "fallback" && item.fallback.participant !== undefined ? [item.fallback.participant] : [],
+            )
+            const timelineParticipantRows = [
+              ...quotedParticipantRows,
+              ...[...rows].reverse(),
+              ...[...incomingRows].sort((left, right) => left.id - right.id),
+            ]
+            const decodedParticipants = yield* Effect.forEach(timelineParticipantRows, (row) =>
               Schema.decodeUnknownEffect(Participant)({
                 id: row.senderId,
                 name: row.senderName,
               }).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "history" }))),
             )
+            const participants = [...fallbackParticipants, ...decodedParticipants]
+
+            let quotedBot: boolean | undefined
+            if ("beforeMessageId" in query) {
+              const byId = new Map<string, HistoryRow>([
+                ...rows.map((row): readonly [string, HistoryRow] => [row.messageId, row]),
+                ...incomingRows.map((row): readonly [string, HistoryRow] => [row.messageId, row]),
+                ...fetchedQuotes.map((row): readonly [string, HistoryRow] => [row.messageId, row]),
+              ])
+              const resolvedSenderIds: string[] = []
+              for (const incRow of incomingRows) {
+                if (incRow.quote === null || incRow.quote === "") continue
+                const targetRow = byId.get(incRow.quote)
+                const rowSender =
+                  targetRow !== undefined && hasKnownRowSender(targetRow) ? targetRow.senderId : undefined
+                const fallbackSender =
+                  sameQuoteChannel && quoteSnapshot?.id === incRow.quote ? quoteSnapshot.senderId : undefined
+                const resolved = rowSender ?? fallbackSender
+                if (resolved !== undefined) resolvedSenderIds.push(resolved)
+              }
+              if (resolvedSenderIds.length > 0) {
+                quotedBot = resolvedSenderIds.some((senderId) => senderId === session.selfId)
+              }
+            }
+
             return {
               bot,
               participants: [...new Map([...participants, bot].map((p) => [p.id, p])).values()],
               messages,
+              ...(quotedMessages.length > 0 ? { quotedMessages } : {}),
               direct: session.isDirect,
-              ...(quotedSenderId === undefined ? {} : { quotedBot: quotedSenderId === session.selfId }),
+              ...(quotedBot === undefined ? {} : { quotedBot }),
             }
           }),
           // 原生发送无法中途撤销：等待当前发送与历史写入落定后再响应回合级中断，插件卸载或超时则立即中止释放。
@@ -1032,7 +1368,9 @@ export const createKoishiHistory = (
                     id: firstId,
                     sender: onlineBot.selfId,
                     time: sentAt,
-                    parts: action.parts,
+                    parts: action.parts.map((part) =>
+                      part.type === "text" ? part : { type: "at" as const, target: part.user },
+                    ),
                     ...(action.quote ? { quote: action.quote } : {}),
                   },
             ).pipe(Effect.mapError(() => new ChannelPlatformError({ operation: "send" })))
