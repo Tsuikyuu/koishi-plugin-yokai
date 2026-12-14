@@ -1430,3 +1430,137 @@ test(
     await f.ctx.lifecycle.flush()
   },
 )
+
+test(
+  "debounced extension event wakes wait and coalesce with follow-up messages identically to @ mentions across group and private chats",
+  { timeout: 20000 },
+  async (t) => {
+    const f = await fixture(t)
+    const fork = f.ctx.plugin(yokai, {
+      ...f.config,
+      roleplay: {
+        character: "default",
+        routineEnabled: false,
+        triggerOnAt: true,
+        triggerOnQuote: false,
+        triggerOnName: false,
+        triggerOnNamePrefix: false,
+        debounceMs: 120,
+        maxDebounceMs: 600,
+      },
+    })
+    assert.ok(fork)
+    await f.ctx.lifecycle.flush()
+    assert.ifError(fork.error)
+
+    let yokaiSvc: Context["yokai"] | undefined
+    const childFork = f.ctx.plugin({
+      inject: ["yokai"],
+      apply: (child) => {
+        yokaiSvc = child.yokai
+        child.yokai.registerEvents([
+          {
+            name: "nudge",
+            attributes: ["from", "to"],
+            prompt: `<nudge time="..." from="发起者ID" to="目标ID">...</nudge>：戳一戳互动`,
+          },
+        ])
+      },
+    })
+    await f.ctx.lifecycle.flush()
+    assert.ok(yokaiSvc !== undefined)
+
+    const sendChat = (options: { readonly id: string; readonly content: string; readonly userId?: string }) => {
+      const session = f.bot.session({
+        type: "message",
+        timestamp: Date.now(),
+        user: { id: options.userId ?? "human", name: options.userId ?? "Human" },
+        channel: { id: "room", type: Universal.Channel.Type.TEXT },
+        guild: { id: "guild" },
+        message: { id: options.id, content: options.content },
+      })
+      session.content = options.content
+      return f.ctx.parallel(session, "message", session)
+    }
+
+    // 先由一次 @ 绑定群聊 room
+    await sendChat({ id: "init-bind", content: '<at id="bot"/> 你好' })
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.sent.length, 1)
+
+    // 1. 单独戳一戳（debounce: true）：不会立即请求 LLM，而是等待 debounceMs，且等待期间的连续戳一戳与路人消息一并进入 <history>
+    const pokeStartedAt = Date.now()
+    const poke1 = yokaiSvc.emitEvent({
+      channel: { platform: "lifecycle-test", channelId: "room" },
+      name: "nudge",
+      attributes: { from: "human", to: "bot" },
+      text: "human 拍了拍 bot",
+      time: pokeStartedAt,
+      wake: true,
+      wakeReason: "human 拍了拍 bot",
+      debounce: true,
+      actor: "human",
+    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 40))
+    assert.equal(f.calls.length, 1)
+    await sendChat({ id: "bystander-during-poke", content: "路人插话", userId: "passerby" })
+    await yokaiSvc.emitEvent({
+      channel: { platform: "lifecycle-test", channelId: "room" },
+      name: "nudge",
+      attributes: { from: "human", to: "bot" },
+      text: "human 再次拍了拍 bot",
+      time: Date.now(),
+    })
+    assert.equal(await poke1, true)
+    assert.ok(Date.now() - pokeStartedAt >= 100)
+    assert.equal(f.calls.length, 2)
+    const pokePrompt = f.calls[1]?.body.messages.find((m) => m.role === "user")?.content ?? ""
+    assert.match(pokePrompt, /<trigger reason="external" source="event:nudge"/)
+    assert.match(pokePrompt, /human 拍了拍 bot/)
+    assert.match(pokePrompt, /human 再次拍了拍 bot/)
+    assert.match(pokePrompt, /id="bystander-during-poke"/)
+
+    // 2. 戳一戳后发起人在防抖窗口内紧接着发送无 @ 消息：合并为单次 LLM 调用（<nudge> 在 <history>，追发消息在 <incoming>）
+    const pokeBeforeMsg = yokaiSvc.emitEvent({
+      channel: { platform: "lifecycle-test", channelId: "room" },
+      name: "nudge",
+      attributes: { from: "human", to: "bot" },
+      text: "human 拍了拍 bot 的头",
+      time: Date.now(),
+      wake: true,
+      wakeReason: "human 拍了拍 bot 的头",
+      debounce: true,
+      actor: "human",
+    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 35))
+    assert.equal(f.calls.length, 2)
+    const followMsg = sendChat({ id: "msg-after-poke", content: "帮我看看今天有啥新闻" })
+    await Promise.all([pokeBeforeMsg, followMsg])
+    assert.equal(f.calls.length, 3)
+    const coalescedPrompt = f.calls[2]?.body.messages.find((m) => m.role === "user")?.content ?? ""
+    assert.match(coalescedPrompt, /human 拍了拍 bot 的头/)
+    assert.match(coalescedPrompt, /<incoming>[\s\S]*id="msg-after-poke"[\s\S]*帮我看看今天有啥新闻[\s\S]*<\/incoming>/)
+
+    // 3. 私聊戳一戳（autoBind: true, debounce: true）：同样先等待防抖窗口再唤醒并正常建档回复
+    const dmStart = Date.now()
+    const dmAccepted = await yokaiSvc.emitEvent({
+      channel: { platform: "lifecycle-test", channelId: "private:poke-friend" },
+      name: "nudge",
+      attributes: { from: "poke-friend", to: "bot" },
+      text: "poke-friend 拍了拍 bot",
+      time: dmStart,
+      wake: true,
+      wakeReason: "poke-friend 拍了拍 bot",
+      debounce: true,
+      actor: "poke-friend",
+      autoBind: true,
+    })
+    assert.equal(dmAccepted, true)
+    assert.ok(Date.now() - dmStart >= 100)
+    assert.equal(f.calls.length, 4)
+
+    childFork.dispose()
+    fork.dispose()
+    await f.ctx.lifecycle.flush()
+  },
+)

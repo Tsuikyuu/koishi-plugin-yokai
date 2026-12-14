@@ -975,3 +975,231 @@ test("ExtensionRegistry.registerElements validates tag rules, parses inbound and
     await ctx.stop()
   }
 })
+
+test("ChannelCoordinator debounced external wakes match @ debounce, coalescing, max-wait cap, and preemption semantics", async () => {
+  const key: ChannelKey = { platform: "test", channelId: "room-debounce" }
+  const presetId = Schema.decodeSync(CharacterId)("default")
+  const actorA = Schema.decodeSync(ParticipantId)("u1")
+  const actorB = Schema.decodeSync(ParticipantId)("u2")
+  const bystanderId = Schema.decodeSync(ParticipantId)("u3")
+
+  const mkMessage = (id: string, sender: ParticipantId, text: string, time: number): Message =>
+    Schema.decodeSync(Message)({
+      id,
+      sender,
+      time,
+      parts: [{ type: "text", text }],
+    })
+
+  type ExecutedTurn =
+    | { readonly kind: "message"; readonly ids: ReadonlyArray<string>; readonly reason: string | undefined }
+    | { readonly kind: "external"; readonly reason: string; readonly time: number }
+    | { readonly kind: "proactive"; readonly reason: string }
+
+  const executed: ExecutedTurn[] = []
+  let holdExternal: {
+    readonly started: Deferred.Deferred<void>
+    readonly release: Deferred.Deferred<void>
+    readonly enterCommitOnRelease: boolean
+  } | undefined
+
+  const coordinator = await Effect.runPromise(
+    makeChannelCoordinator<string>(
+      { debounceMs: 80, maxDebounceMs: 220 },
+      {
+        runMessage: (batch, tryEnterCommit) =>
+          Effect.gen(function* () {
+            const allowed = yield* tryEnterCommit
+            if (!allowed) return
+            executed.push({
+              kind: "message",
+              ids: batch.messages.map((m) => m.id),
+              reason: batch.reason,
+            })
+          }),
+        runProactive: () => Effect.void,
+        runAmbient: () => Effect.void,
+        runScheduled: () => Effect.void,
+        runExternal: (job, tryEnterCommit) =>
+          Effect.gen(function* () {
+            const gate = holdExternal
+            if (gate !== undefined) {
+              holdExternal = undefined
+              yield* Deferred.succeed(gate.started, void 0)
+              yield* Deferred.await(gate.release)
+              if (gate.enterCommitOnRelease && tryEnterCommit !== undefined) {
+                const allowed = yield* tryEnterCommit
+                if (!allowed) return
+              }
+            } else if (tryEnterCommit !== undefined) {
+              const allowed = yield* tryEnterCommit
+              if (!allowed) return
+            }
+            executed.push({ kind: "external", reason: job.reason, time: job.time })
+          }),
+      },
+      (effect) => Effect.forkDetach(effect),
+    ),
+  )
+
+  // 1. 连续防抖事件在窗口内合并为单次外部唤醒，无关路人消息不劫持为 message 批次也不延长防抖，且触发时间推进至实际开火时刻
+  const startedAt = Date.now()
+  const f1 = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitExternal({
+        channel: key,
+        reason: "u1 拍了拍 bot",
+        source: "event:nudge",
+        time: startedAt,
+        debounce: true,
+        actor: actorA,
+      }),
+    ),
+  )
+  await Effect.runPromise(Effect.sleep("25 millis"))
+  assert.equal(executed.length, 0)
+  // 路人无 @ 发言返回 false，不升级为 message 回合
+  const bystanderMerged = await Effect.runPromise(
+    coordinator.submitMessage({
+      key,
+      presetId,
+      context: "ctx-bystander",
+      message: mkMessage("m-bystander", bystanderId, "路过闲聊", Date.now()),
+      triggered: false,
+      now: Date.now(),
+    }),
+  )
+  assert.equal(bystanderMerged, false)
+
+  const f2 = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitExternal({
+        channel: key,
+        reason: "u2 拍了拍 bot",
+        source: "event:nudge",
+        time: Date.now(),
+        debounce: true,
+        actor: actorB,
+      }),
+    ),
+  )
+  assert.equal(await Effect.runPromise(Fiber.join(f1)), true)
+  assert.equal(await Effect.runPromise(Fiber.join(f2)), true)
+  const elapsedMs = Date.now() - startedAt
+  assert.ok(elapsedMs >= 90)
+  assert.equal(executed.length, 1)
+  assert.equal(executed[0]?.kind, "external")
+  if (executed[0]?.kind === "external") {
+    assert.equal(executed[0].reason, "u1 拍了拍 bot；u2 拍了拍 bot")
+    assert.ok(executed[0].time >= startedAt + 80)
+  }
+
+  // 2. 用户先触发防抖事件（带 actor），紧接着在窗口内追发不带 @ 的普通消息：自动合并为单次 message 回合且保留事件原因
+  const pokeFiber = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitExternal({
+        channel: key,
+        reason: "u1 拍了拍 bot",
+        source: "event:nudge",
+        time: Date.now(),
+        debounce: true,
+        actor: actorA,
+      }),
+    ),
+  )
+  await Effect.runPromise(Effect.sleep("25 millis"))
+  const followMsgFiber = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitMessage({
+        key,
+        presetId,
+        context: "ctx-u1",
+        message: mkMessage("m-after-poke", actorA, "在吗帮个忙", Date.now()),
+        triggered: false,
+        now: Date.now(),
+      }),
+    ),
+  )
+  assert.equal(await Effect.runPromise(Fiber.join(pokeFiber)), true)
+  assert.equal(await Effect.runPromise(Fiber.join(followMsgFiber)), true)
+  assert.equal(executed.length, 2)
+  assert.deepEqual(executed[1], {
+    kind: "message",
+    ids: ["m-after-poke"],
+    reason: "u1 拍了拍 bot",
+  })
+
+  // 3. 用户先 @ 触发消息防抖，随后在窗口内又发来防抖事件：合并进同一次 message 回合，不重复触发第二次回合
+  const atFiber = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitMessage({
+        key,
+        presetId,
+        context: "ctx-at",
+        message: mkMessage("m-at", actorA, "@bot 看看", Date.now()),
+        triggered: true,
+        now: Date.now(),
+      }),
+    ),
+  )
+  await Effect.runPromise(Effect.sleep("25 millis"))
+  const pokeAfterAt = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitExternal({
+        channel: key,
+        reason: "u1 拍了拍 bot",
+        source: "event:nudge",
+        time: Date.now(),
+        debounce: true,
+        actor: actorA,
+      }),
+    ),
+  )
+  assert.equal(await Effect.runPromise(Fiber.join(atFiber)), true)
+  assert.equal(await Effect.runPromise(Fiber.join(pokeAfterAt)), true)
+  assert.equal(executed.length, 3)
+  assert.deepEqual(executed[2], {
+    kind: "message",
+    ids: ["m-at"],
+    reason: "u1 拍了拍 bot",
+  })
+
+  // 4. 防抖外部事件进入思考但尚未提交时，发起人追发消息立即抢占旧推理并合并为单次 message 回合
+  const gateStarted = await Effect.runPromise(Deferred.make<void>())
+  const gateRelease = await Effect.runPromise(Deferred.make<void>())
+  holdExternal = { started: gateStarted, release: gateRelease, enterCommitOnRelease: true }
+
+  const thinkingPoke = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitExternal({
+        channel: key,
+        reason: "u1 拍了拍 bot",
+        source: "event:nudge",
+        time: Date.now(),
+        debounce: true,
+        actor: actorA,
+      }),
+    ),
+  )
+  await Effect.runPromise(Deferred.await(gateStarted))
+  const preemptingMsg = await Effect.runPromise(
+    Effect.forkDetach(
+      coordinator.submitMessage({
+        key,
+        presetId,
+        context: "ctx-preempt",
+        message: mkMessage("m-preempt", actorA, "别急我还没说完", Date.now()),
+        triggered: false,
+        now: Date.now(),
+      }),
+    ),
+  )
+  assert.equal(await Effect.runPromise(Fiber.join(thinkingPoke)), true)
+  assert.equal(await Effect.runPromise(Fiber.join(preemptingMsg)), true)
+  assert.equal(executed.length, 4)
+  assert.deepEqual(executed[3], {
+    kind: "message",
+    ids: ["m-preempt"],
+    reason: "u1 拍了拍 bot",
+  })
+})

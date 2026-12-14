@@ -1,6 +1,6 @@
 import type { Effect } from "effect"
 import type { ChannelKey } from "../channels/channel"
-import type { Message } from "../channels/message"
+import type { Message, ParticipantId } from "../channels/message"
 import type { CharacterId } from "../characters/character"
 import type { ScheduleTask } from "../scheduling/schedule"
 import type { ProactiveTrigger } from "./next-reply/triggers"
@@ -28,6 +28,9 @@ export interface ExternalTriggerJob {
   readonly reason: string
   readonly source?: string
   readonly time: number
+  readonly now?: number
+  readonly debounce?: boolean
+  readonly actor?: ParticipantId
   readonly autoBind?: boolean
   readonly presetId?: CharacterId
 }
@@ -46,7 +49,7 @@ export interface ChannelTurnRunner<Ctx, ScheduleError = never> {
     tryEnterCommit: Effect.Effect<boolean>,
   ) => Effect.Effect<void>
   readonly runScheduled: (task: ScheduleTask) => Effect.Effect<void, ScheduleError>
-  readonly runExternal?: (job: ExternalTriggerJob) => Effect.Effect<void>
+  readonly runExternal?: (job: ExternalTriggerJob, tryEnterCommit?: Effect.Effect<boolean>) => Effect.Effect<void>
 }
 
 export interface ChannelCoordinator<Ctx, ScheduleError = never> {

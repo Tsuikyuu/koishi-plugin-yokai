@@ -25,7 +25,7 @@ import { ChannelStore, ChannelStoreError } from "../channels/store"
 import { ChannelMediaStore } from "../channels/media"
 import { channelMediaStoreFile } from "../channels/file-media"
 import type { KoishiHistoryError } from "../channels/history"
-import { messageText } from "../channels/message"
+import { messageText, ParticipantId } from "../channels/message"
 import { CharacterCatalog } from "../characters/catalog"
 import { CharacterRoutinesLive } from "../characters/generated-routines"
 import { CharacterRoutines } from "../characters/routines"
@@ -247,7 +247,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
                 Effect.annotateLogs({ channel: channelIdOf(payload), trigger: "schedule" }),
               )
             }),
-          runExternal: (job) =>
+          runExternal: (job, tryEnterCommit) =>
             Effect.gen(function* () {
               const session = yield* history.sessionFor(
                 job.channel,
@@ -260,7 +260,23 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
                   catch: () => new ChannelStoreError({ operation: "attach" }),
                 }).pipe(Effect.uninterruptible, databaseGate.withPermit)
               }
-              const result = yield* execute(session, (roleplay) => roleplay.external(job))
+              let committed = tryEnterCommit === undefined
+              const trackedCommit =
+                tryEnterCommit === undefined
+                  ? undefined
+                  : tryEnterCommit.pipe(
+                      Effect.tap((allowed) =>
+                        Effect.sync(() => {
+                          if (allowed) committed = true
+                        }),
+                      ),
+                    )
+              const result = yield* execute(session, (roleplay) =>
+                roleplay.external(job, trackedCommit === undefined ? undefined : { tryEnterCommit: trackedCommit }),
+              )
+              if (committed && job.debounce === true && !session.isDirect) {
+                yield* ambientService.onExplicitTurn(job.channel, (yield* DateTime.nowAsDate).getTime())
+              }
               yield* Effect.logDebug(`回合完成（执行动作 ${result.actionsExecuted} 个）`)
             }).pipe(
               Effect.catchCause(report),
@@ -270,6 +286,11 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
         },
         (effect) => Effect.sync(() => run(effect)),
       )
+
+      const decodeOptionalActor = (raw: string | undefined) =>
+        raw === undefined || raw.trim() === ""
+          ? Effect.succeed(undefined)
+          : Schema.decodeUnknownEffect(ParticipantId)(raw.trim()).pipe(Effect.orElseSucceed(() => undefined))
 
       yield* Effect.acquireRelease(
         Effect.sync(() =>
@@ -281,13 +302,18 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
               const exit = await Effect.runPromise(
                 Fiber.await(
                   run(
-                    coordinator.submitExternal({
-                      channel: event.channel,
-                      reason: event.wakeReason ?? (recorded.text !== "" ? recorded.text : `<${recorded.name} />`),
-                      source: `event:${recorded.name}`,
-                      time: recorded.time,
-                      ...(event.autoBind === undefined ? {} : { autoBind: event.autoBind }),
-                      presetId: event.presetId ?? config.characterId,
+                    Effect.gen(function* () {
+                      const actor = yield* decodeOptionalActor(event.actor)
+                      return yield* coordinator.submitExternal({
+                        channel: event.channel,
+                        reason: event.wakeReason ?? (recorded.text !== "" ? recorded.text : `<${recorded.name} />`),
+                        source: `event:${recorded.name}`,
+                        time: recorded.time,
+                        ...(event.debounce === undefined ? {} : { debounce: event.debounce }),
+                        ...(actor === undefined ? {} : { actor }),
+                        ...(event.autoBind === undefined ? {} : { autoBind: event.autoBind }),
+                        presetId: event.presetId ?? config.characterId,
+                      })
                     }),
                   ),
                 ),
@@ -299,13 +325,18 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
               Effect.runPromise(
                 Fiber.await(
                   run(
-                    coordinator.submitExternal({
-                      channel: trigger.channel,
-                      reason: trigger.reason,
-                      ...(trigger.source === undefined ? {} : { source: trigger.source }),
-                      time: trigger.time ?? Date.now(),
-                      ...(trigger.autoBind === undefined ? {} : { autoBind: trigger.autoBind }),
-                      presetId: trigger.presetId ?? config.characterId,
+                    Effect.gen(function* () {
+                      const actor = yield* decodeOptionalActor(trigger.actor)
+                      return yield* coordinator.submitExternal({
+                        channel: trigger.channel,
+                        reason: trigger.reason,
+                        ...(trigger.source === undefined ? {} : { source: trigger.source }),
+                        time: trigger.time ?? (yield* DateTime.nowAsDate).getTime(),
+                        ...(trigger.debounce === undefined ? {} : { debounce: trigger.debounce }),
+                        ...(actor === undefined ? {} : { actor }),
+                        ...(trigger.autoBind === undefined ? {} : { autoBind: trigger.autoBind }),
+                        presetId: trigger.presetId ?? config.characterId,
+                      })
                     }),
                   ),
                 ),

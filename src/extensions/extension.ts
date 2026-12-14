@@ -130,6 +130,8 @@ export interface ChannelEventInput {
   readonly time?: number
   readonly wake?: boolean
   readonly wakeReason?: string
+  readonly debounce?: boolean
+  readonly actor?: string
   readonly autoBind?: boolean
   readonly presetId?: CharacterId
 }
@@ -161,6 +163,8 @@ export interface ExternalTriggerInput {
   readonly reason: string
   readonly source?: string
   readonly time?: number
+  readonly debounce?: boolean
+  readonly actor?: string
   readonly autoBind?: boolean
   readonly presetId?: CharacterId
 }
