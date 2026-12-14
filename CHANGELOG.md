@@ -7,6 +7,9 @@
 ## 2026-12-14
 
 ### 新增与改进
+- **扩展事件防抖唤醒与消息合并（与 `@` 提及对齐）**：
+  - 在 `ChannelEventInput` 与 `ExternalTriggerInput` 中新增可选 `debounce?: boolean` 与 `actor?: string`（未开启时保持原有即时唤醒兼容行为）。
+  - 开启 `debounce: true` 的扩展事件唤醒共用频道 `roleplay.debounceMs` / `roleplay.maxDebounceMs` 防抖调度器：等待窗口内的连续事件、发起人（`actor`）追发的无 `@` 消息及 `@` 触发消息双向合并为单次模型调用，并在模型尚未进入发送提交阶段前支持与 `@` 一致的抢占重想。
 - **补齐跨滑窗被引用消息（`quote`）上下文可见性**：
   - 当触发消息或 `<history>` 滑窗内消息引用了超出近期 50 条滑窗的早期消息时，按频道作用域从 `yokai_history` 回查完整记录（去重并限制单轮最多恢复 10 条），按时间正序注入 `ChannelHistory.quotedMessages` 并在提示词中渲染 `# 被引用的较早消息`（`<quoted>`），同时接入多模态优先选图窗口、参与者列表与消息引用校验。
   - 当被引用消息不在 `yokai_history` 中（如机器人入群或启动前的早期消息）而入站 `session.quote` / `<quote>` 携带了适配器已解码的元素内容时，复用标准入站元素解析管线（含已注册的 `ExtensionElement`、图片落盘、分享卡片与行内小表情）以 `direction: "quoted"` 补齐落库且不覆盖已有历史、不污染主时间线滑窗顺序，并在部分元数据缺失（无发送者或时间戳）时安全降级、保持 `quotedBot` 判定准确。
