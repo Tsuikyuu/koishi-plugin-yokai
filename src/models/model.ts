@@ -80,16 +80,19 @@ export const ModelOutput = Schema.Union([
 ])
 export type ModelOutput = typeof ModelOutput.Type
 
+export const ModelErrorKinds = [
+  "Authentication",
+  "RateLimit",
+  "Http",
+  "Transport",
+  "Timeout",
+  "InvalidResponse",
+  "IncompleteResponse",
+  "Recording",
+] as const
+export type ModelErrorKind = (typeof ModelErrorKinds)[number]
+
 export class ModelError extends Schema.TaggedError<ModelError>()("ModelError", {
-  kind: Schema.Literals([
-    "Authentication",
-    "RateLimit",
-    "Http",
-    "Transport",
-    "Timeout",
-    "InvalidResponse",
-    "IncompleteResponse",
-    "Recording",
-  ]),
+  kind: Schema.Literals(ModelErrorKinds),
   status: Schema.optionalKey(Schema.Number),
 }) {}

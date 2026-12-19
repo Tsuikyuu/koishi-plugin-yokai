@@ -23,6 +23,7 @@ import { decodeChannelResponse } from "../src/dialogue/response/parse-xml"
 import type { ExtensionAction, ExtensionTool, TurnCommittedEvent } from "../src/extensions/extension"
 import { makeExtensionRegistry, MaxChannelEvents } from "../src/extensions/memory-registry"
 import { ExtensionRegistry } from "../src/extensions/registry"
+import { makeModelRegistry } from "../src/models/memory-registry"
 import { ModelGateway } from "../src/models/gateway"
 import type { ModelInput, ModelOutput } from "../src/models/model"
 import { databaseLayer } from "../src/runtime/database"
@@ -636,6 +637,7 @@ test("YokaiKoishiService exposes ctx.yokai and auto-disposes registrations when 
     const defaultId = Schema.decodeSync(CharacterId)("default")
     ctx.plugin(YokaiKoishiService, {
       registry,
+      models: makeModelRegistry(),
       emitEvent: async (event) => {
         registry.recordEvent(event)
         return true
@@ -949,6 +951,7 @@ test("ExtensionRegistry.registerElements validates tag rules, parses inbound and
     // Service auto-dispose cleans up registerElements when child plugin unloads
     ctx.plugin(YokaiKoishiService, {
       registry,
+      models: makeModelRegistry(),
       emitEvent: async () => true,
       submitTrigger: async () => true,
       getCharacterPreset: async () => samplePreset,

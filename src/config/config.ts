@@ -1,9 +1,4 @@
-import type {
-  DeepSeekProviderConfig,
-  GeminiProviderConfig,
-  OpenAIProviderConfig,
-  ProactiveProbeConfig,
-} from "./validation"
+import type { ProactiveProbeConfig } from "./validation"
 
 export interface Config {
   readonly version: 1
@@ -11,9 +6,6 @@ export interface Config {
   readonly timezone: string
   readonly models: {
     readonly default?: string | undefined
-    readonly deepseek?: DeepSeekProviderConfig
-    readonly openai?: OpenAIProviderConfig
-    readonly gemini?: GeminiProviderConfig
   }
   readonly characters: {
     readonly directory: string

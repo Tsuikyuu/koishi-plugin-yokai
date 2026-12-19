@@ -16,9 +16,12 @@ import type {
 } from "../extensions/extension"
 import type { ExtensionRegistry } from "../extensions/registry"
 import type { ModelInput, ModelOutput } from "../models/model"
+import type { ModelProvider } from "../models/provider"
+import type { ModelRegistry } from "../models/registry"
 
 export interface YokaiServiceHandlers {
   readonly registry: ExtensionRegistry["Service"]
+  readonly models: ModelRegistry["Service"]
   readonly emitEvent: (event: ChannelEventInput) => Promise<boolean>
   readonly submitTrigger: (trigger: ExternalTriggerInput) => Promise<boolean>
   readonly getCharacterPreset: (characterId: CharacterId) => Promise<CharacterPreset>
@@ -66,6 +69,10 @@ export class YokaiKoishiService extends Service<YokaiServiceHandlers> implements
 
   registerContext(provider: ExtensionContextProvider, scope?: ExtensionScope): ExtensionDispose {
     return this.bindCallerDispose(this.handlers.registry.registerContext(provider, scope))
+  }
+
+  registerModelProvider(provider: ModelProvider): ExtensionDispose {
+    return this.bindCallerDispose(this.handlers.models.registerProvider(provider))
   }
 
   onTurnCommitted(listener: TurnCommittedListener): ExtensionDispose {

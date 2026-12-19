@@ -4,6 +4,18 @@
 
 ---
 
+## 2026-12-19
+
+### 架构重构
+- **移除内置 LLM 适配器并抽象为 `ctx.yokai` 模型扩展服务**：
+  - 移除 `yokai` 内置的 DeepSeek、OpenAI（Responses / Chat Completions）与 Gemini 适配器实现、HTTP/SSE 客户端以及各供应商专属配置项；`models` 配置块精简为仅保留通用的 `models.default`（格式 `<provider>/<model>`）。
+  - 在 `YokaiService` 上新增 `registerModelProvider(provider)` 扩展契约，并导出 `ModelProvider`、`ModelProviderError` 等供应商无关的纯 TypeScript 类型与错误类；内部新增 `ModelRegistry`（`src/models/registry.ts` / `src/models/memory-registry.ts`）统一负责 `Redacted` 边界转换、输出校验、`AbortSignal` 取消传播、动态 `yokai-model` 下拉列表同步以及调试模式下的 `ModelGatewayRecorded` 调用记录。
+  - 启动时始终暴露 `ctx.yokai` 服务（不再因未选定 `models.default` 提前返回），并将 `CharacterRoutines` 改为惰性按需生成，避免主插件与模型扩展插件之间的启动时序死锁。
+- **拆分独立模型扩展插件 `koishi-plugin-yokai-gemini`（`external/yokai-gemini`）**：
+  - 独立承载 Gemini API 配置、模型目录分页拉取、SSE 流式聚合、`thoughtSignature` 续接、多模态图片编码与原生联网工具支持，通过 `ctx.yokai.registerModelProvider` 接入主插件。
+
+---
+
 ## 2026-12-14
 
 ### 新增与改进

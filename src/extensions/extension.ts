@@ -5,6 +5,7 @@ import type { CharacterId } from "../characters/character"
 import type { CharacterPreset } from "../characters/preset"
 import type { ImageMimeType } from "../media/image"
 import type { ModelInput, ModelOutput, ModelTool } from "../models/model"
+import type { ModelProvider } from "../models/provider"
 
 export type ExtensionDispose = () => void
 
@@ -199,6 +200,7 @@ export interface YokaiService {
     scope?: ExtensionScope,
   ) => ExtensionDispose
   readonly registerContext: (provider: ExtensionContextProvider, scope?: ExtensionScope) => ExtensionDispose
+  readonly registerModelProvider: (provider: ModelProvider) => ExtensionDispose
   readonly emitEvent: (event: ChannelEventInput) => Promise<boolean>
   readonly submitTrigger: (trigger: ExternalTriggerInput) => Promise<boolean>
   readonly onTurnCommitted: (listener: TurnCommittedListener) => ExtensionDispose

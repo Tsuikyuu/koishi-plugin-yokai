@@ -102,6 +102,7 @@ test("replaceable service protocols only import contract constructors at runtime
     "channels/store.ts",
     "extensions/registry.ts",
     "models/gateway.ts",
+    "models/registry.ts",
     "notebook/store.ts",
     "scheduling/store.ts",
   ]) {

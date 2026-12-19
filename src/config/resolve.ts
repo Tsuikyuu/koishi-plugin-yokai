@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { Effect, Redacted, Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { CharacterId } from "../characters/character"
 import { ensureDefaultPresetFile } from "../characters/default-preset"
 import { resolvePresetPath } from "../characters/file-catalog"
@@ -7,37 +7,8 @@ import { DefaultAmbientProbeConfig } from "../dialogue/ambient/probe"
 import { AppConfig } from "./validation"
 import { ConfigurationError } from "./error"
 import type { Config } from "./config"
-import type { ResolvedModelConfig } from "./resolved-model"
 
 const fail = (field: string, reason: string) => new ConfigurationError({ path: "yokai", field, reason })
-
-export const resolveModel = Effect.fn("Yokai.resolveModel")(function* (
-  raw: unknown,
-): Effect.fn.Return<ResolvedModelConfig, ConfigurationError> {
-  const models = yield* Schema.decodeUnknownEffect(AppConfig.fields.models, { onExcessProperty: "error" })(raw).pipe(
-    Effect.mapError(() => fail("models", "模型配置不符合契约")),
-  )
-  const selected = models.default?.trim()
-  if (!selected) return yield* Effect.fail(fail("models.default", "尚未选择模型"))
-  const provider = selected.slice(0, selected.indexOf("/"))
-  if (provider !== "deepseek" && provider !== "openai" && provider !== "gemini") {
-    return yield* Effect.fail(fail("models.default", "不支持的模型供应商"))
-  }
-  const settings = models[provider]
-  if (!settings) return yield* Effect.fail(fail(`models.${provider}`, "缺少所选模型的供应商配置"))
-  const { apiKey } = settings
-  if (!apiKey?.trim()) return yield* Effect.fail(fail(`models.${provider}.apiKey`, "所选模型的 API 密钥为空"))
-  const resolved = {
-    model: selected.slice(provider.length + 1),
-    timeoutMs: settings.timeoutMs ?? 60000,
-    apiKey: Redacted.make(apiKey),
-  }
-  switch (provider) {
-    case "deepseek": return { ...models.deepseek, ...resolved, provider }
-    case "openai": return { ...models.openai, ...resolved, provider }
-    case "gemini": return { ...models.gemini, ...resolved, provider }
-  }
-})
 
 export const resolveConfig = Effect.fn("Yokai.resolveConfig")(function* (raw: Config, baseDir: string) {
   // Koishi 的响应式配置仅代理属性读取，必须显式取值而不能枚举代理。
@@ -45,7 +16,9 @@ export const resolveConfig = Effect.fn("Yokai.resolveConfig")(function* (raw: Co
     version: raw.version,
     ...(raw.debug === undefined ? {} : { debug: raw.debug }),
     timezone: raw.timezone,
-    models: raw.models,
+    models: {
+      ...(raw.models.default === undefined ? {} : { default: raw.models.default }),
+    },
     characters: raw.characters,
     roleplay: raw.roleplay,
   }

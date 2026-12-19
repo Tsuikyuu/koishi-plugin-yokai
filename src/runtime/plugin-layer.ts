@@ -7,14 +7,13 @@ import {
   Fiber,
   FiberSet,
   Layer,
-  Ref,
   Schema,
   Semaphore,
 } from "effect"
 import { Universal, type Context, type Session } from "koishi"
 import type { Config } from "../config/schema"
 import type { ConfigurationError } from "../config/error"
-import { resolveConfig, resolveModel } from "../config/resolve"
+import { resolveConfig } from "../config/resolve"
 import { ChannelRoleplay, type ChannelReplyError } from "../dialogue/dialogue"
 import { ChannelRoleplayLive } from "../dialogue/execute"
 import { makeChannelCoordinator } from "../dialogue/channel-coordinator"
@@ -28,6 +27,7 @@ import type { KoishiHistoryError } from "../channels/history"
 import { messageText, ParticipantId } from "../channels/message"
 import { CharacterCatalog } from "../characters/catalog"
 import { CharacterRoutinesLive } from "../characters/generated-routines"
+import { CharacterRoutineError } from "../characters/routine"
 import { CharacterRoutines } from "../characters/routines"
 import { stickerStoreLayer } from "../characters/koishi-sticker-store"
 import { ChannelTriggers } from "../dialogue/next-reply/triggers"
@@ -42,12 +42,10 @@ import { CharacterCatalogLocal } from "../characters/file-catalog"
 import { databaseLayer } from "./database"
 import { createKoishiHistory, keyOf } from "../channels/koishi-history"
 import { loggerLayer } from "./logger"
-import { ModelHttpKoishi } from "../models/http/koishi-client"
-import { makeImageSupport, watchModelSchema } from "./model-schema"
-import { ModelGatewayDeepSeek } from "../models/deepseek/gateway"
-import { ModelGatewayOpenAI } from "../models/openai/gateway"
-import { ModelGatewayGemini } from "../models/gemini/gateway"
+import { watchModelSchema } from "./model-schema"
 import { ModelGateway } from "../models/gateway"
+import { makeModelRegistry } from "../models/memory-registry"
+import type { ModelUnavailableError } from "../models/registry"
 import { ModelTraceStoreFile } from "../models/records/file-store"
 import { ExtensionRegistry } from "../extensions/registry"
 import { makeExtensionRegistry } from "../extensions/memory-registry"
@@ -60,20 +58,20 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const config = yield* resolveConfig(raw, ctx.baseDir)
-      const http = ModelHttpKoishi(ctx.http)
-      const imageSupport = yield* makeImageSupport()
-      // 模型列表是控制台输入选项，失败只影响可选项，不阻断插件启动。
-      yield* watchModelSchema(ctx, raw.models, imageSupport).pipe(Effect.provide(http))
-      // 未选择模型时保持插件存活以拉取可选模型列表，待选定模型后再自动重载进入运行态。
-      if (!raw.models.default?.trim()) {
+      const modelRegistry = makeModelRegistry()
+      let selectedModel = raw.models.default
+      yield* watchModelSchema(
+        ctx,
+        modelRegistry,
+        () => selectedModel,
+        (next) => {
+          selectedModel = next
+        },
+      )
+      if (!selectedModel?.trim()) {
         yield* Effect.logWarning(
-          "尚未选择当前模型（models.default），请先在配置中选择模型；填入任一供应商 API 密钥后会自动获取可选列表",
+          "尚未选择当前模型（models.default），请先启用模型扩展插件（如 yokai-gemini）并在配置中选择模型",
         )
-        yield* Effect.acquireRelease(
-          Effect.sync(() => ctx.accept(["models"], (updated: Config) => Boolean(updated.models.default?.trim()))),
-          (dispose) => Effect.sync(dispose),
-        )
-        return
       }
       const databaseGate = yield* Semaphore.make(1)
       const base = yield* Layer.build(
@@ -85,36 +83,34 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
       )
       const catalog = () => CharacterCatalogLocal(config.directory, config.presets)
       const modelLayer = Effect.gen(function* () {
-        const selected = yield* resolveModel(raw.models)
-        const imageInput = (yield* Ref.get(imageSupport)).get(`${selected.provider}/${selected.model}`) ?? true
-        const capabilities = { imageInput }
-        const providerGateway = (
-          selected.provider === "deepseek"
-            ? ModelGatewayDeepSeek(selected, capabilities)
-            : selected.provider === "gemini"
-              ? ModelGatewayGemini(selected, capabilities)
-              : ModelGatewayOpenAI(selected, capabilities)
-        ).pipe(Layer.provide(http))
+        const resolved = yield* modelRegistry.resolveGateway(selectedModel)
+        const providerGateway = Layer.succeed(ModelGateway, resolved.gateway)
         return raw.debug === true
-          ? ModelGatewayRecorded(selected.model).pipe(Layer.provide(providerGateway))
+          ? ModelGatewayRecorded(resolved.modelId).pipe(Layer.provide(providerGateway))
           : providerGateway
       })
       const channels = yield* ChannelStore.pipe(Effect.provideContext(base))
-      const presets = yield* Effect.gen(function* () {
-        const characters = yield* CharacterCatalog
-        const ids = yield* channels.listPresetIds()
-        return yield* Effect.forEach(
-          [config.characterId, ...ids.filter((id) => id !== config.characterId)],
-          characters.get,
-        )
-      }).pipe(Effect.provide(catalog()))
       const media = channelMediaStoreFile(ctx.http, join(config.dataDirectory, "media"), ctx.baseDir)
       const routines = config.routineEnabled
         ? yield* CharacterRoutines.pipe(
             Effect.provideContext(
               yield* Layer.build(
-                CharacterRoutinesLive(presets, config.timezone).pipe(Layer.provide(yield* modelLayer)),
-              ).pipe(Effect.provideContext(base)),
+                CharacterRoutinesLive({
+                  timezone: config.timezone,
+                  loadPreset: (id) =>
+                    Effect.flatMap(CharacterCatalog, (service) => service.get(id)).pipe(
+                      Effect.provide(catalog()),
+                      Effect.mapError((error) => new CharacterRoutineError({ reason: error.message })),
+                    ),
+                  resolveGateway: () =>
+                    Effect.gen(function* () {
+                      const layer = yield* modelLayer
+                      return yield* ModelGateway.pipe(Effect.provide(layer), Effect.provideContext(base))
+                    }).pipe(
+                      Effect.mapError((error) => new CharacterRoutineError({ reason: error.message })),
+                    ),
+                }),
+              ),
             ),
           )
         : undefined
@@ -156,7 +152,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
 
       const coordinator = yield* makeChannelCoordinator<
         Session,
-        ConfigurationError | ChannelReplyError | KoishiHistoryError
+        ConfigurationError | ModelUnavailableError | ChannelReplyError | KoishiHistoryError
       >(
         config.debounce,
         {
@@ -296,6 +292,7 @@ export const pluginLayer = (ctx: Context, raw: Config) =>
         Effect.sync(() =>
           ctx.plugin(YokaiKoishiService, {
             registry: extensionRegistry,
+            models: modelRegistry,
             emitEvent: async (event) => {
               const recorded = extensionRegistry.recordEvent(event)
               if (event.wake !== true) return true

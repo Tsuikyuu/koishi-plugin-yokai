@@ -1,19 +1,14 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test, { type TestContext } from "node:test"
 import SQLite from "@koishijs/plugin-database-sqlite"
 import { Bot, Context, h, HTTP, Logger, Universal } from "koishi"
-import { Schema } from "effect"
 import { stringify } from "yaml"
 import * as yokai from "../src/index"
 import type { Config } from "../src/config/schema"
-
-// Effect's default environment provider takes one process snapshot; reuse one
-// unique fixture key across the plugin restarts exercised by this test file.
 
 const deferred = <A>() => {
   let resolve = (_value: A) => {}
@@ -22,28 +17,21 @@ const deferred = <A>() => {
   })
   return { promise, resolve }
 }
-const RequestBody = Schema.Struct({
-  model: Schema.String,
-  stream: Schema.Literal(true),
-  messages: Schema.Array(Schema.Struct({ role: Schema.String, content: Schema.String })),
-  tools: Schema.optionalKey(Schema.Array(Schema.Unknown)),
-  temperature: Schema.optionalKey(Schema.Number),
-})
-interface Call {
-  readonly body: typeof RequestBody.Type
-  readonly response: ServerResponse
-  readonly closed: Promise<void>
+interface CallBody {
+  readonly model: string
+  readonly messages: ReadonlyArray<{ readonly role: string; readonly content: string }>
+  readonly tools?: ReadonlyArray<yokai.ModelTool>
+  readonly webAccess?: boolean
 }
-const readRequest = async (request: IncomingMessage) => {
-  const chunks: Buffer[] = []
-  for await (const chunk of request) chunks.push(Buffer.from(chunk))
-  return Schema.decodeUnknownSync(RequestBody)(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+interface Call {
+  readonly body: CallBody
+  readonly finish: (content: string) => void
+  readonly closed: Promise<void>
+  readonly aborted: () => boolean
+  readonly settled: () => boolean
 }
 const complete = (call: Call, content: string) => {
-  call.response.setHeader("Content-Type", "text/event-stream; charset=utf-8")
-  const delta = { choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] }
-  const stop = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }
-  call.response.end(`data: ${JSON.stringify(delta)}\n\ndata: ${JSON.stringify(stop)}\n\ndata: [DONE]\n\n`)
+  call.finish(content)
 }
 const routine = JSON.stringify({ entries: [{ start: "00:00", end: "24:00", activity: "reading" }] })
 const preset = (
@@ -94,7 +82,7 @@ const addBot = (ctx: Context, sent: string[]) => {
   return { bot: registered, fork }
 }
 
-const fixture = async (t: TestContext) => {
+const fixture = async (t: TestContext, options?: { readonly registerProvider?: boolean }) => {
   const directory = await mkdtemp(join(tmpdir(), "yokai-lifecycle-"))
   const filename = join(directory, "data/yokai/characters/default.yml")
   await mkdir(join(directory, "data/yokai/characters"), { recursive: true })
@@ -103,38 +91,81 @@ const fixture = async (t: TestContext) => {
   const firstRoutine = deferred<Call>()
   let pendingReply = deferred<Call>()
   let holdReply = false
+  let holdRoutine = false
   let replyHandler: ((call: Call) => void) | undefined
-  const server = createServer((request, response) => {
-    void readRequest(request)
-      .then((body) => {
-        const closed = deferred<void>()
-        response.on("close", () => closed.resolve())
-        const call: Call = { body, response, closed: closed.promise }
-        calls.push(call)
-        if (body.tools === undefined) {
-          if (calls.length === 1) firstRoutine.resolve(call)
-          else complete(call, routine)
-        } else if (replyHandler) {
-          replyHandler(call)
-        } else if (holdReply) {
-          pendingReply.resolve(call)
-        } else {
-          complete(
-            call,
-            `<response><think/><actions><message>reply ${body.model}</message></actions><status/></response>`,
-          )
-        }
-      })
-      .catch((error: unknown) => response.destroy(error instanceof Error ? error : new Error("invalid test request")))
-  })
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
-  const address = server.address()
-  assert.ok(address && typeof address !== "string")
   const ctx = new Context()
   ctx.baseDir = directory
   ctx.plugin(SQLite, { path: ":memory:" })
   const httpFork = ctx.plugin(HTTP)
   assert.ok(httpFork)
+  if (options?.registerProvider !== false) {
+    ctx.plugin({
+      name: "mock-llm-provider",
+      inject: ["yokai"],
+      apply: (providerCtx) => {
+        providerCtx.yokai.registerModelProvider({
+          id: "mock",
+          listModels: async () => [{ id: "model-a" }, { id: "model-b" }],
+          generate: (modelId, input, signal) =>
+            new Promise((resolve, reject) => {
+              const closed = deferred<void>()
+              let done = false
+              const onAbort = () => {
+                done = true
+                closed.resolve()
+                reject(new yokai.ModelProviderError("Timeout"))
+              }
+              if (signal.aborted) {
+                onAbort()
+                return
+              }
+              signal.addEventListener("abort", onAbort, { once: true })
+              const body: CallBody = {
+                model: modelId,
+                messages: input.messages.map((message) => ({
+                  role: message.role,
+                  content:
+                    typeof message.content === "string"
+                      ? message.content
+                      : message.content.map((part) => (part.type === "text" ? part.text : "[image]")).join(""),
+                })),
+                ...(input.tools === undefined ? {} : { tools: input.tools }),
+                ...(input.webAccess === undefined ? {} : { webAccess: input.webAccess }),
+              }
+              const call: Call = {
+                body,
+                finish: (content) => {
+                  done = true
+                  signal.removeEventListener("abort", onAbort)
+                  resolve({ text: content })
+                },
+                closed: closed.promise,
+                aborted: () => signal.aborted,
+                settled: () => done,
+              }
+              calls.push(call)
+              if (body.tools === undefined) {
+                if (holdRoutine) {
+                  firstRoutine.resolve(call)
+                } else {
+                  firstRoutine.resolve(call)
+                  complete(call, routine)
+                }
+              } else if (replyHandler) {
+                replyHandler(call)
+              } else if (holdReply) {
+                pendingReply.resolve(call)
+              } else {
+                complete(
+                  call,
+                  `<response><think/><actions><message>reply ${body.model}</message></actions><status/></response>`,
+                )
+              }
+            }),
+        })
+      },
+    })
+  }
   const sent: string[] = []
   const { bot, fork: botFork } = addBot(ctx, sent)
   await ctx.start()
@@ -143,20 +174,13 @@ const fixture = async (t: TestContext) => {
     await ctx.lifecycle.flush()
     await ctx.stop()
     await ctx.lifecycle.flush()
-    server.closeAllConnections()
-    await new Promise<void>((resolve) => server.close(() => resolve()))
     await rm(directory, { recursive: true, force: true })
   })
   const config: Config = {
     version: 1,
     timezone: "Asia/Shanghai",
     models: {
-      default: "deepseek/model-a",
-      deepseek: {
-        apiKey: "fixture-secret",
-        baseUrl: `http://127.0.0.1:${address.port}`,
-        timeoutMs: 10000,
-      },
+      default: "mock/model-a",
     },
     characters: { directory: "characters", presets: { default: "default.yml" } },
     roleplay: { character: "default", debounceMs: 0 },
@@ -187,6 +211,10 @@ const fixture = async (t: TestContext) => {
     httpFork,
     firstRoutine,
     receive,
+    blockRoutine: () => {
+      holdRoutine = true
+      return firstRoutine.promise
+    },
     blockReply: () => {
       holdReply = true
       pendingReply = deferred<Call>()
@@ -219,7 +247,7 @@ const trackIntervals = (t: TestContext) => {
 }
 
 test(
-  "native plugin initializes before listening, reloads file/model snapshots, and fully disposes an active turn",
+  "native plugin initializes cleanly, reloads file/model snapshots, and fully disposes an active turn",
   { timeout: 20000 },
   async (t) => {
     const intervals = trackIntervals(t)
@@ -228,40 +256,27 @@ test(
     const baselineTimers = intervals.size
     const fork = f.ctx.plugin(yokai, f.config)
     assert.ok(fork)
-    const startup = await Promise.race([
-      f.firstRoutine.promise,
-      f.ctx.lifecycle.flush().then(() => {
-        assert.ifError(fork.error)
-        assert.fail("startup completed without a routine request")
-      }),
-    ])
-    assert.equal(f.hookCount(), baselineHooks)
-    assert.equal(intervals.size, baselineTimers)
-    await f.receive("before-ready")
-    assert.equal(f.calls.length, 1)
-    complete(startup, routine)
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
+    assert.equal(f.calls.length, 0)
     assert.equal(f.hookCount(), baselineHooks + 1)
     assert.equal(intervals.size, baselineTimers + 1)
     assert.deepEqual(await f.ctx.database.get("yokai_history", {}), [])
 
     await f.receive("first")
     assert.deepEqual(f.sent, ["reply model-a"])
+    assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 1)
     assert.ok(f.calls.at(-1)?.body.messages.some((message) => message.content.includes("original-setting")))
     await writeFile(f.filename, stringify(preset("edited-setting")))
-    const provider = f.config.models.deepseek
-    assert.ok(provider)
     const updated: Config = {
       ...f.config,
-      models: { ...f.config.models, default: "deepseek/model-b", deepseek: { ...provider, temperature: 0.7 } },
+      models: { default: "mock/model-b" },
     }
     fork.update(updated)
     await f.ctx.lifecycle.flush()
     await f.receive("second")
     assert.deepEqual(f.sent, ["reply model-a", "reply model-b"])
     assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 1)
-    assert.equal(f.calls.at(-1)?.body.temperature, 0.7)
     assert.ok(f.calls.at(-1)?.body.messages.some((message) => message.content.includes("edited-setting")))
     assert.equal(f.hookCount(), baselineHooks + 1)
     assert.equal(intervals.size, baselineTimers + 1)
@@ -317,9 +332,10 @@ test(
     fork.update({ ...f.config, roleplay: { ...f.config.roleplay, routineEnabled: true } })
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
-    assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 1)
+    assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 0)
     assert.equal(f.hookCount(), baselineHooks + 1)
     await f.receive("enabled")
+    assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 1)
     const enabled = f.calls.at(-1)
     assert.ok(enabled)
     const enabledContext = enabled.body.messages.map((message) => message.content).join("\n")
@@ -362,14 +378,6 @@ test(
     const baselineTimers = intervals.size
     const fork = f.ctx.plugin(yokai, f.config)
     assert.ok(fork)
-    const startup = await Promise.race([
-      f.firstRoutine.promise,
-      f.ctx.lifecycle.flush().then(() => {
-        assert.ifError(fork.error)
-        assert.fail("startup completed without a routine request")
-      }),
-    ])
-    complete(startup, routine)
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
     const blocked = f.blockReply()
@@ -391,9 +399,9 @@ test(
     assert.ifError(fork.error)
     assert.equal(f.hookCount(), baselineHooks + 1)
     assert.equal(intervals.size, baselineTimers + 1)
-    assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 2)
     await f.receive("after-service-restored")
     assert.deepEqual(f.sent, ["reply model-a"])
+    assert.equal(f.calls.filter((call) => call.body.tools === undefined).length, 2)
     assert.equal(f.calls.filter((call) => call.body.tools !== undefined).length, 2)
     fork.dispose()
     await f.ctx.lifecycle.flush()
@@ -403,7 +411,7 @@ test(
 )
 
 test(
-  "disposing during routine initialization cancels acquisition without registering late work",
+  "disposing during lazy routine initialization cancels acquisition without registering late work",
   { timeout: 20000 },
   async (t) => {
     const intervals = trackIntervals(t)
@@ -412,22 +420,20 @@ test(
     const baselineTimers = intervals.size
     const fork = f.ctx.plugin(yokai, f.config)
     assert.ok(fork)
-    const startup = await Promise.race([
-      f.firstRoutine.promise,
-      f.ctx.lifecycle.flush().then(() => {
-        assert.ifError(fork.error)
-        assert.fail("startup completed without a routine request")
-      }),
-    ])
+    await f.ctx.lifecycle.flush()
+    assert.ifError(fork.error)
+    const routinePending = f.blockRoutine()
+    const running = f.receive("first")
+    const startup = await routinePending
     fork.dispose()
     await startup.closed
+    await running
     await f.ctx.lifecycle.flush()
     assert.equal(f.hookCount(), baselineHooks)
     assert.equal(intervals.size, baselineTimers)
     await f.receive("after-initialization-disposed")
     assert.equal(f.calls.length, 1)
     assert.deepEqual(f.sent, [])
-    assert.deepEqual(await f.ctx.database.get("yokai_history", {}), [])
   },
 )
 
@@ -449,14 +455,6 @@ test(
     })
     const fork = f.ctx.plugin(yokai, f.config)
     assert.ok(fork)
-    const startup = await Promise.race([
-      f.firstRoutine.promise,
-      f.ctx.lifecycle.flush().then(() => {
-        assert.ifError(fork.error)
-        assert.fail("startup completed without a routine request")
-      }),
-    ])
-    complete(startup, routine)
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
 
@@ -500,8 +498,8 @@ test(
     await f.receive("arm-silence", "room-b")
     const proactive = await proactiveGate.promise
     assert.ok(proactive.body.messages.some((message) => message.content.includes("room-b")))
-    assert.equal(scheduled.response.writableEnded, false)
-    assert.equal(scheduled.response.destroyed, false)
+    assert.equal(scheduled.settled(), false)
+    assert.equal(scheduled.aborted(), false)
     assert.equal(
       f.calls.filter((call) =>
         call.body.messages.some((message) => message.content.includes('<trigger reason="wake-up"')),
@@ -760,7 +758,7 @@ test(
     const firstCall = await inFlight.promise
     // 路人在模型思考期间发言：不应中断当前 HTTP 请求
     await send({ id: "p2", content: "路人路过", userId: "bystander" })
-    assert.equal(firstCall.response.destroyed, false)
+    assert.equal(firstCall.aborted(), false)
     // 提及者继续追发下半句：立即中断未发出的旧请求，防抖后合并为新请求
     const partTwo = send({ id: "p3", content: "这是补充的下半句" })
     await firstCall.closed
@@ -1193,54 +1191,13 @@ test(
 )
 
 test(
-  "plugin starts cleanly without models.default, populates configured provider models, and activates once a model is chosen",
+  "plugin exposes yokai service without models.default, discovers extension providers dynamically, and activates once a model is chosen",
   { timeout: 15000 },
   async (t) => {
     const intervals = trackIntervals(t)
-    const f = await fixture(t)
+    const f = await fixture(t, { registerProvider: false })
     const baselineHooks = f.hookCount()
     const baselineTimers = intervals.size
-    const geminiRequests: string[] = []
-    const geminiServer = createServer((request, response) => {
-      geminiRequests.push(`${request.method} ${request.url}`)
-      response.setHeader("Content-Type", "application/json")
-      if (request.method === "GET" && request.url === "/v1beta/models") {
-        response.end(
-          JSON.stringify({
-            models: [{ name: "models/gemini-test", supportedGenerationMethods: ["generateContent"] }],
-          }),
-        )
-        return
-      }
-      if (request.method === "POST" && request.url === "/v1beta/models/gemini-test:streamGenerateContent?alt=sse") {
-        const chunks: Buffer[] = []
-        request.on("data", (chunk: Buffer) => chunks.push(chunk))
-        request.on("end", () => {
-          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"))
-          const hasTools =
-            typeof parsed === "object" && parsed !== null && "tools" in parsed && parsed.tools !== undefined
-          const text =
-            !hasTools
-              ? routine
-              : "<response><think/><actions><message>gemini ready</message></actions><status/></response>"
-          response.setHeader("Content-Type", "text/event-stream; charset=utf-8")
-          response.end(
-            `data: ${JSON.stringify({ candidates: [{ finishReason: "STOP", content: { role: "model", parts: [{ text }] } }] })}\n\n`,
-          )
-        })
-        return
-      }
-      response.statusCode = 404
-      response.end("{}")
-    })
-    await new Promise<void>((resolve) => geminiServer.listen(0, "127.0.0.1", resolve))
-    t.after(async () => {
-      geminiServer.closeAllConnections()
-      await new Promise<void>((resolve) => geminiServer.close(() => resolve()))
-    })
-    const geminiAddress = geminiServer.address()
-    assert.ok(geminiAddress && typeof geminiAddress !== "string")
-    const geminiBaseUrl = `http://127.0.0.1:${geminiAddress.port}/v1beta`
 
     const schemaUpdated = new Promise<void>((resolve) => {
       const dispose = f.ctx.on("internal/schema", (name) => {
@@ -1253,9 +1210,6 @@ test(
     })
 
     const initialConfig = yokai.Config({
-      models: {
-        gemini: { apiKey: "gemini-secret", baseUrl: geminiBaseUrl, timeoutMs: 10000 },
-      },
       roleplay: { character: "default", debounceMs: 0 },
     })
     assert.equal(initialConfig.models.default, undefined)
@@ -1263,32 +1217,52 @@ test(
     assert.ok(fork)
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
-    assert.equal(f.hookCount(), baselineHooks)
-    assert.equal(intervals.size, baselineTimers)
+    assert.equal(f.hookCount(), baselineHooks + 1)
+    assert.equal(intervals.size, baselineTimers + 1)
+
+    // 扩展插件在 yokai 启动后注册模型供应商
+    const generatedModels: string[] = []
+    const providerFork = f.ctx.plugin({
+      name: "gemini-extension-fixture",
+      inject: ["yokai"],
+      apply: (extCtx) => {
+        extCtx.yokai.registerModelProvider({
+          id: "gemini",
+          listModels: async () => [{ id: "gemini-test" }],
+          generate: async (modelId, input) => {
+            generatedModels.push(modelId)
+            return {
+              text:
+                input.tools === undefined
+                  ? routine
+                  : "<response><think/><actions><message>gemini ready</message></actions><status/></response>",
+            }
+          },
+        })
+      },
+    })
+    assert.ok(providerFork)
     await schemaUpdated
     assert.deepEqual(
       (f.ctx.schema.get("yokai-model").list ?? []).map((option) => option.value),
       ["gemini/gemini-test"],
     )
 
-    // 选定模型后自动重载并进入运行态（生成日程、挂载监听与定时器并正常回复）
+    // 选定模型后响应式生效，直接完成惰性日程生成与对话回复
     fork.update({
       ...initialConfig,
       models: {
-        ...initialConfig.models,
         default: "gemini/gemini-test",
       },
     })
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
-    assert.equal(f.hookCount(), baselineHooks + 1)
-    assert.equal(intervals.size, baselineTimers + 1)
 
     await f.receive("first")
     assert.deepEqual(f.sent, ["gemini ready"])
-    assert.ok(geminiRequests.includes("GET /v1beta/models"))
-    assert.ok(geminiRequests.includes("POST /v1beta/models/gemini-test:streamGenerateContent?alt=sse"))
+    assert.deepEqual(generatedModels, ["gemini-test", "gemini-test"])
 
+    providerFork.dispose()
     fork.dispose()
     await f.ctx.lifecycle.flush()
     assert.equal(f.hookCount(), baselineHooks)
@@ -1297,15 +1271,12 @@ test(
 )
 
 test(
-  "share cards trigger private turns with <share> context and roleplay.webAccess toggles built-in web tools without affecting startup routines",
+  "share cards trigger private turns with <share> context and roleplay.webAccess toggles webAccess flag without affecting routines",
   { timeout: 15000 },
   async (t) => {
     const f = await fixture(t)
     const fork = f.ctx.plugin(yokai, f.config)
     assert.ok(fork)
-    const startup = await f.firstRoutine.promise
-    assert.equal(startup.body.tools, undefined)
-    complete(startup, routine)
     await f.ctx.lifecycle.flush()
     assert.ifError(fork.error)
 
@@ -1335,16 +1306,15 @@ test(
 
     await sendDirectCard("card-1")
     assert.equal(f.sent.length, 1)
+    const routineCall = f.calls.find((call) => call.body.tools === undefined)
+    assert.ok(routineCall)
+    assert.equal(routineCall.body.webAccess, undefined)
     const enabledCall = f.calls.at(-1)
     assert.ok(enabledCall)
     const enabledPrompt = enabledCall.body.messages.map((item) => item.content).join("\n")
     assert.match(enabledPrompt, /<share source="哔哩哔哩" title="角色扮演测试视频" url="https:\/\/b23\.tv\/xyz123" \/>/)
     assert.match(enabledPrompt, /联网搜索与网页阅读/)
-    assert.ok(
-      enabledCall.body.tools?.some(
-        (tool) => typeof tool === "object" && tool !== null && "type" in tool && tool.type === "deepseek_read_url",
-      ),
-    )
+    assert.equal(enabledCall.body.webAccess, true)
 
     fork.update({
       ...f.config,
@@ -1359,12 +1329,7 @@ test(
     assert.ok(disabledCall)
     const disabledPrompt = disabledCall.body.messages.map((item) => item.content).join("\n")
     assert.doesNotMatch(disabledPrompt, /联网搜索与网页阅读/)
-    assert.equal(
-      disabledCall.body.tools?.some(
-        (tool) => typeof tool === "object" && tool !== null && "type" in tool && tool.type !== "function",
-      ),
-      false,
-    )
+    assert.equal(disabledCall.body.webAccess, undefined)
 
     fork.dispose()
     await f.ctx.lifecycle.flush()
