@@ -66,7 +66,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
     if (event !== undefined) historyLines.push(eventXml(event))
     eventIndex++
   }
-  const user = [
+  const contextBody = [
     "# 当前环境",
     `<environment>${element("channel_id", channel.channelId)}${element("platform", channel.platform)}` +
       `${element("bot_id", history.bot.id)}${element("direct", `${history.direct}`)}<time>${time}</time>${element("timezone", timezone)}` +
@@ -146,6 +146,8 @@ export const buildChannelContext: ChannelContextBuilder = ({
     ...(extraContext !== undefined && extraContext.length > 0
       ? extraContext.flatMap((block) => (block.title ? [`# ${block.title}`, block.content] : [block.content]))
       : []),
+  ].join("\n")
+  const hints = [
     "# 提示",
     `- 消息最开头的“${preset.character.name}”（若存在）只是一个对你的称呼，并不与后面的词构成组合关系，如：“${preset.character.name}硬盘怎么扩容”实际上是在问“硬盘怎么扩容？”`,
     "- 并非每一条消息都需要回复",
@@ -157,12 +159,13 @@ export const buildChannelContext: ChannelContextBuilder = ({
       : [
           "- 群聊里别人后续不 @ 或不叫你名字时默认不会唤醒你；如果这轮你问了对方问题、正在你来我往地聊天尚未收尾、或对方话才说一半，记得在 response 末尾加上合适的 <next-reply /> 继续听下一句；若话题已结束则不要加。",
         ]),
-    "- 附带画面的图片以 attached=\"true\" 出现在后续图片片段中；attached=\"false\" 表示你看不到这张图，请忽视，有人问起就说看不到。",
+    "- 附带画面的图片以 attached=\"true\" 出现；群友都在看同一张图，当作你瞥了一眼即可，不必复述画面或照念图里文字。attached=\"false\" 表示你看不到这张图，请忽视，有人问起就说看不到。",
     "- 若要使用与消息ID或参与者ID有关的功能（如 quote、at、next-reply），请仔细核对上下文中的真实 id，切勿填写昵称或机器人自己的 bot_id！",
     "- 请在输出前仔细思考：",
     "  1. 你需要哪些信息？你是否记得它们？如果不记得，仔细遍历**整个聊天记录**去找到它们",
     "  2. 你的输出是否符合**所有的要求、设定**？如果不符合，需要修正",
     "  3. 检查发言节奏与近期 <history> 中自己的气泡形态：是否把几层意思用一串逗号硬塞进了单个长气泡？是否陷入了“表情包 + 一段话”或连刷表情包的固定套路？若是，拆成自然的短气泡或删去多余表情包",
+    "  4. 若本轮有附带图片，检查 <message> 是否在描述画面、念图中文字或当解说员；若是，删掉描述，只留角色真实反应",
     "  完成后，才能输出正式的结果",
   ].join("\n")
   const attachmentParts: ReadonlyArray<ModelUserPart> = attachments.flatMap((attachment): ReadonlyArray<ModelUserPart> => [
@@ -179,7 +182,9 @@ export const buildChannelContext: ChannelContextBuilder = ({
     },
   ])
   const content: ModelUserContent =
-    attachments.length === 0 ? user : [{ type: "text", text: user }, ...attachmentParts]
+    attachments.length === 0
+      ? `${contextBody}\n${hints}`
+      : [{ type: "text", text: contextBody }, ...attachmentParts, { type: "text", text: hints }]
   return {
     messages: [
       {

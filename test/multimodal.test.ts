@@ -605,14 +605,19 @@ test("context skips known/self stickers in attachment window and renders dynamic
   const firstPart = user.content[0]
   const secondPart = user.content[1]
   const thirdPart = user.content[2]
+  const fourthPart = user.content[3]
   assert.ok(firstPart?.type === "text")
   assert.ok(secondPart?.type === "text")
   assert.ok(thirdPart?.type === "image")
+  assert.ok(fourthPart?.type === "text")
   assert.match(firstPart.text, /<stickers count="1" limit="40">\n<sticker id="sleepy">趴在被窝里困得睁不开眼<\/sticker>\n<\/stickers>/)
   assert.match(firstPart.text, /<image kind="image" attached="true" ref="img_1" \/>/)
   assert.match(firstPart.text, /<message id="m2"[^>]*><sticker id="sleepy">趴在被窝里困得睁不开眼<\/sticker><\/message>/)
+  assert.doesNotMatch(firstPart.text, /# 提示/)
   assert.match(secondPart.text, /<attachment ref="img_1" message_id="m1"/)
   assert.equal(Redacted.value(thirdPart.data), Buffer.from(png).toString("base64"))
+  assert.match(fourthPart.text, /^# 提示/)
+  assert.match(fourthPart.text, /检查 <message> 是否在描述画面/)
 })
 
 test("character saves a sticker from group chat and manages/reuses it globally across another channel", async () => {
