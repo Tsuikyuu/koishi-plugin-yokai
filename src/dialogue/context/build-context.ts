@@ -1,11 +1,69 @@
 import { Redacted } from "effect"
+import type { ChannelHistory } from "../../channels/messaging"
 import type { ChannelContextBuilder } from "./context"
 import { element, escapeXml, eventXml, localTime, messageXml, type KnownStickerView } from "./xml"
 import { characterContext } from "../../characters/prompt"
-import { MaxCharacterStickers } from "../../characters/sticker"
+import { MaxCharacterStickers, type Sticker } from "../../characters/sticker"
 import { routineContext } from "./routine-context"
 import { channelOutputProtocol } from "../response/protocol"
 import type { ModelUserContent, ModelUserPart } from "../../models/model"
+
+const hashString = (input: string): number => {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < input.length; index++) {
+    hash ^= input.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return hash >>> 0
+}
+
+export interface StickerContextEntry {
+  readonly sticker: Sticker
+  readonly recent: boolean
+}
+
+// 按回合种子确定性打散未在近期历史发过的表情包，消除长列表中间盲区；近期自己刚发过的移至末尾并标记 recent。
+export const orderStickersForContext = (
+  stickers: ReadonlyArray<Sticker>,
+  history: ChannelHistory,
+  knownStickers: ReadonlyMap<string, KnownStickerView>,
+  seed: string,
+): ReadonlyArray<StickerContextEntry> => {
+  const lastUsedIndex = new Map<string, number>()
+  for (const [messageIndex, message] of history.messages.entries()) {
+    if (message.sender !== history.bot.id) continue
+    for (const part of message.parts) {
+      if (part.type !== "image") continue
+      const directId = "stickerId" in part ? part.stickerId : undefined
+      const matchedId = directId ?? ("sha256" in part ? knownStickers.get(part.sha256)?.id : undefined)
+      if (matchedId !== undefined) {
+        lastUsedIndex.set(matchedId, messageIndex)
+      }
+    }
+  }
+  const fresh: Sticker[] = []
+  const recent: Array<{ readonly sticker: Sticker; readonly usedAt: number }> = []
+  for (const sticker of stickers) {
+    const usedAt = lastUsedIndex.get(sticker.id)
+    if (usedAt === undefined) {
+      fresh.push(sticker)
+    } else {
+      recent.push({ sticker, usedAt })
+    }
+  }
+  fresh.sort((left, right) => {
+    const leftHash = hashString(`${seed}:${left.id}`)
+    const rightHash = hashString(`${seed}:${right.id}`)
+    return leftHash !== rightHash ? leftHash - rightHash : left.id.localeCompare(right.id)
+  })
+  recent.sort((left, right) =>
+    left.usedAt !== right.usedAt ? left.usedAt - right.usedAt : left.sticker.id.localeCompare(right.sticker.id),
+  )
+  return [
+    ...fresh.map((sticker): StickerContextEntry => ({ sticker, recent: false })),
+    ...recent.map(({ sticker }): StickerContextEntry => ({ sticker, recent: true })),
+  ]
+}
 
 export const buildChannelContext: ChannelContextBuilder = ({
   channel,
@@ -46,7 +104,11 @@ export const buildChannelContext: ChannelContextBuilder = ({
       message,
     ]),
   )
-  const stickerLines = stickers.map((sticker) => `<sticker id="${escapeXml(sticker.id)}">${escapeXml(sticker.summary)}</sticker>`)
+  const orderedStickers = orderStickersForContext(stickers, history, knownStickers, `${channel.id}:${time}`)
+  const stickerLines = orderedStickers.map(
+    ({ sticker, recent }) =>
+      `<sticker id="${escapeXml(sticker.id)}"${recent ? ' recent="true"' : ""}>${escapeXml(sticker.summary)}</sticker>`,
+  )
   const quotedLines = quotedMessages.map((message) => messageXml(message, refs, knownStickers))
   // 保持 history.messages 原有顺序不变，仅将外部互动事件按时间戳穿插进对应位置。
   const historyLines: string[] = []
@@ -164,7 +226,7 @@ export const buildChannelContext: ChannelContextBuilder = ({
     "- 请在输出前仔细思考：",
     "  1. 你需要哪些信息？你是否记得它们？如果不记得，仔细遍历**整个聊天记录**去找到它们",
     "  2. 你的输出是否符合**所有的要求、设定**？如果不符合，需要修正",
-    "  3. 检查发言节奏与近期 <history> 中自己的气泡形态：是否把几层意思用一串逗号硬塞进了单个长气泡？是否陷入了“表情包 + 一段话”或连刷表情包的固定套路？若是，拆成自然的短气泡或删去多余表情包",
+    "  3. 检查发言节奏与近期 <history> 中自己的气泡形态：是否把几层意思用一串逗号硬塞进了单个长气泡（若是则拆成短气泡）？表情包节奏是否自然——若近期几轮一直纯文字且本轮有贴切表情包，可顺手融入多气泡短句中（不必只单扔一张）；若上一两轮刚发过表情包或又挑了标有 recent=\"true\" 的同一张图，则改用纯文字或换一张未标 recent 的图",
     "  4. 若本轮有附带图片，检查 <message> 是否在描述画面、念图中文字或当解说员；若是，删掉描述，只留角色真实反应",
     "  完成后，才能输出正式的结果",
   ].join("\n")

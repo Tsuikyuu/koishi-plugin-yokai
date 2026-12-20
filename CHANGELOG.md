@@ -10,6 +10,9 @@
 - **消除多模态看图机械复述倾向**：
   - 调整 `buildChannelContext` 在存在图片附件时的片段编排顺序，将 `# 提示` 自检块置于 `<attachment>` 与图片二进制之后作为末尾文本约束，并新增“检查 `<message>` 是否在描述画面或照念图中文字”输出前自检项。
   - 在 `protocol.ts` 与内置默认预设 `presets/default.yml` 中明确 `<think>` 与 `<message>` 的视觉边界（`<sticker-save>` 画面描述仅限标签正文、`<message>` 严禁充当读图解说员），并补充不耦合角色个人设定的群友日常晒图与带字截图回应示例。
+- **优化表情包多气泡混发节奏与候选多样性**：
+  - 调整 `protocol.ts`、`build-context.ts` 与 `presets/default.yml` 中的表情包指引，解除“纯文字为主 + 仅单甩一张代替打字 + 自检删去多余表情包”的过度压制，引导表情包自然融入多条短 `<message>` 气泡前后自由穿插，改为依据近期 `<history>` 自己是否刚发过表情包动态控频。
+  - 在 `buildChannelContext` 中新增 `orderStickersForContext`：按当前回合种子确定性打散未在近期 `<history>` 使用过的表情包顺序以消除 40 张长列表的中间注意力盲区，并将近期自己刚发过的表情包后置且标记 `recent="true"`，抑制重复发送单一固定表情包。
 
 ---
 

@@ -24,7 +24,7 @@ import { CharacterCatalogStatic } from "../src/characters/static-catalog"
 import { MaxCharacterStickers, StickerId, type Sticker } from "../src/characters/sticker"
 import { CharacterStickers, StickerConflict, StickerNotFound } from "../src/characters/sticker-store"
 import { stickerStoreLayer } from "../src/characters/koishi-sticker-store"
-import { buildChannelContext } from "../src/dialogue/context/build-context"
+import { buildChannelContext, orderStickersForContext } from "../src/dialogue/context/build-context"
 import { messageXml } from "../src/dialogue/context/xml"
 import { countAvailableImages, selectImages } from "../src/dialogue/context/attachments"
 import type { ChannelTrigger } from "../src/dialogue/trigger"
@@ -594,7 +594,7 @@ test("context skips known/self stickers in attachment window and renders dynamic
   if (typeof system?.content === "string") {
     assert.match(system.content, /## 表情包使用与管理/)
     assert.match(system.content, /短句分泡/)
-    assert.match(system.content, /克制使用与反定式/)
+    assert.match(system.content, /多气泡自然混发与反定式/)
     assert.doesNotMatch(system.content, /趴在被窝里困得睁不开眼/)
   }
 
@@ -618,6 +618,106 @@ test("context skips known/self stickers in attachment window and renders dynamic
   assert.equal(Redacted.value(thirdPart.data), Buffer.from(png).toString("base64"))
   assert.match(fourthPart.text, /^# 提示/)
   assert.match(fourthPart.text, /检查 <message> 是否在描述画面/)
+})
+
+test("sticker context order shuffles unused stickers across turns and demotes bot recently used stickers to the tail", () => {
+  const characterId = Schema.decodeSync(CharacterId)("default")
+  const botId = Schema.decodeSync(ParticipantId)("bot")
+  const userId = Schema.decodeSync(ParticipantId)("u1")
+  const makeSticker = (index: number): Sticker => {
+    const bytes = new Uint8Array([...png, index])
+    return {
+      id: Schema.decodeSync(StickerId)(`sticker_${index}`),
+      characterId,
+      sha256: sha256Of(bytes),
+      mimeType: "image/png",
+      byteLength: bytes.byteLength,
+      summary: `表情 ${index}`,
+      createdAt: new Date(1000 + index),
+      updatedAt: new Date(1000 + index),
+    }
+  }
+  const pool = Array.from({ length: 12 }, (_, index) => makeSticker(index))
+  const usedById = pool[2]
+  const usedByHash = pool[5]
+  const usedByHumanOnly = pool[8]
+  assert.ok(usedById && usedByHash && usedByHumanOnly)
+  const knownStickers = new Map(pool.map((item) => [item.sha256, { id: item.id, summary: item.summary }]))
+  const history: ChannelHistory = {
+    bot: { id: botId, name: "Bot" },
+    participants: [
+      { id: userId, name: "Alice" },
+      { id: botId, name: "Bot" },
+    ],
+    messages: [
+      {
+        id: Schema.decodeSync(MessageId)("m1"),
+        sender: botId,
+        time: 10,
+        parts: [
+          {
+            type: "image",
+            kind: "sticker",
+            sha256: usedByHash.sha256,
+            mimeType: "image/png",
+            byteLength: usedByHash.byteLength,
+          },
+        ],
+      },
+      {
+        id: Schema.decodeSync(MessageId)("m2"),
+        sender: userId,
+        time: 20,
+        parts: [
+          {
+            type: "image",
+            kind: "sticker",
+            sha256: usedByHumanOnly.sha256,
+            mimeType: "image/png",
+            byteLength: usedByHumanOnly.byteLength,
+          },
+        ],
+      },
+      {
+        id: Schema.decodeSync(MessageId)("m3"),
+        sender: botId,
+        time: 30,
+        parts: [
+          {
+            type: "image",
+            kind: "sticker",
+            sha256: usedById.sha256,
+            mimeType: "image/png",
+            byteLength: usedById.byteLength,
+            stickerId: usedById.id,
+            summary: usedById.summary,
+          },
+        ],
+      },
+    ],
+    direct: false,
+  }
+
+  const turnA = orderStickersForContext(pool, history, knownStickers, "room:1000")
+  const turnB = orderStickersForContext(pool, history, knownStickers, "room:2000")
+  const turnASame = orderStickersForContext(pool, history, knownStickers, "room:1000")
+  assert.deepEqual(
+    turnA.map((entry) => ({ id: entry.sticker.id, recent: entry.recent })),
+    turnASame.map((entry) => ({ id: entry.sticker.id, recent: entry.recent })),
+  )
+  assert.deepEqual(
+    turnA.slice(-2).map((entry) => ({ id: entry.sticker.id, recent: entry.recent })),
+    [
+      { id: usedByHash.id, recent: true },
+      { id: usedById.id, recent: true },
+    ],
+  )
+  assert.ok(turnA.slice(0, -2).every((entry) => !entry.recent))
+  assert.ok(turnA.some((entry) => entry.sticker.id === usedByHumanOnly.id && !entry.recent))
+  assert.notDeepEqual(
+    turnA.slice(0, -2).map((entry) => entry.sticker.id),
+    turnB.slice(0, -2).map((entry) => entry.sticker.id),
+  )
 })
 
 test("character saves a sticker from group chat and manages/reuses it globally across another channel", async () => {
